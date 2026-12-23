@@ -1,0 +1,73 @@
+name: Verificar y publicar en main
+
+on:
+  push:
+    branches: [updates]
+  pull_request:
+    branches: [updates, main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Validar Rust en Windows
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Preparar Rust estable
+        run: rustup toolchain install stable --profile minimal --component rustfmt
+      - name: Comprobar formato, pruebas y compilación
+        shell: pwsh
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $commits = @($env:GITHUB_SHA)
+          if ($env:GITHUB_EVENT_NAME -eq 'push') {
+            $base = $env:BEFORE
+            if ($base -eq ('0' * 40)) { $base = 'origin/main' }
+            $commits = @(git rev-list --reverse --topo-order "$base..$env:GITHUB_SHA")
+            if (!$commits.Count) { $commits = @($env:GITHUB_SHA) }
+          }
+          foreach ($sha in $commits) {
+            Write-Host "::group::Verificar $sha"
+            git checkout --detach --force $sha
+            cargo +stable fmt --all -- --check
+            cargo +stable test --locked --release
+            cargo +stable build --locked --release
+            Write-Host '::endgroup::'
+          }
+
+  promote:
+    name: Actualizar main
+    needs: verify
+    if: github.event_name == 'push' && github.ref == 'refs/heads/updates' && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Publicar solo la revisión verificada
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch origin refs/heads/updates:refs/remotes/origin/updates refs/heads/main:refs/remotes/origin/main
+          if [[ "$(git rev-parse origin/updates)" != "$GITHUB_SHA" ]]; then
+            echo "Hay otra revisión en updates. Se omite esta publicación."
+            exit 0
+          fi
+          git merge-base --is-ancestor origin/main "$GITHUB_SHA" || {
+            echo "::error::Integra los cambios de main en updates antes de publicar."
+            exit 1
+          }
+          git push origin "$GITHUB_SHA:refs/heads/main"

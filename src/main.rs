@@ -1,6 +1,15 @@
 #![windows_subsystem = "windows"]
 mod audio;
+mod chat;
+mod destinations;
+mod placement;
 mod preview;
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Record,
+    Rehearse,
+    Live,
+}
 use eframe::egui::{self, Color32, RichText, Vec2};
 use std::{
     io::{BufRead, BufReader, Write},
@@ -41,6 +50,9 @@ fn devices(kind: &str) -> Vec<String> {
     } else {
         "Sin micrófono".into()
     }];
+    if kind == "video" {
+        a.push("Cámara de prueba · patrón de color".into());
+    }
     if let Ok(o) = ff()
         .args(["-list_devices", "true", "-f", "dshow", "-i", "dummy"])
         .output()
@@ -77,11 +89,13 @@ fn endpoint(server: &str, key: &str) -> Option<String> {
     ))
 }
 struct Session {
+    rehearsal: bool,
     image: preview::Picture,
     child: Child,
     audio: Option<audio::AudioHandle>,
     level: Arc<AtomicU64>,
     frames: Arc<AtomicU64>,
+    failed: Arc<AtomicU64>,
     stop: Option<Instant>,
     file: Option<String>,
 }
@@ -111,16 +125,18 @@ impl Drop for Session {
 }
 #[derive(Default)]
 struct Studio {
+    editing: bool,
+    placement: placement::Placement,
     fps_index: usize,
     monitor: Option<preview::Monitor>,
     texture: Option<egui::TextureHandle>,
     want_preview: bool,
-    settings: (bool, bool, bool, usize),
+    settings: (bool, bool, bool, usize, usize),
+    repaint: Option<egui::Context>,
     cameras: Vec<String>,
     camera: usize,
-    service: usize,
-    server: String,
-    key: String,
+    routes: destinations::Destinations,
+    chat: chat::Chat,
     vertical: bool,
     hd: bool,
     desktop: bool,
@@ -146,7 +162,9 @@ impl Studio {
             format!("scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=fast_bilinear,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p")
         }
     }
-    fn start(&self, local: bool) -> Result<Session, &'static str> {
+    fn start(&self, mode: Mode) -> Result<Session, &'static str> {
+        let local = mode == Mode::Record;
+        let rehearsal = mode == Mode::Rehearse;
         let file = local.then(|| {
             format!(
                 "Prueba-{}.mp4",
@@ -162,12 +180,12 @@ impl Studio {
                 .with_file_name(f)
                 .to_string_lossy()
                 .into_owned(),
-            None => endpoint(&self.server, &self.key)
-                .ok_or("Revisa la URL RTMP o RTMPS y la clave de emisión.")?,
+            None if rehearsal => "NUL".to_string(),
+            None => self.routes.url()?,
         };
         let mut c = ff();
         c.args([
-            "-n",
+            if rehearsal { "-y" } else { "-n" },
             "-loglevel",
             "error",
             "-progress",
@@ -279,6 +297,19 @@ impl Studio {
                 "zerolatency",
             ]);
         }
+        let multi = mode == Mode::Live && self.routes.count() > 1;
+        if multi {
+            c.args([
+                "-flags:v",
+                "+global_header",
+                "-flags:a",
+                "+global_header",
+                "-use_fifo",
+                "1",
+                "-fifo_options",
+                "queue_size=90:drop_pkts_on_overflow=1",
+            ]);
+        }
         c.args([
             "-g",
             &(self.fps() * 2).to_string(),
@@ -297,7 +328,13 @@ impl Studio {
             "-b:a",
             "128k",
             "-f",
-            if local { "mp4" } else { "flv" },
+            if local {
+                "mp4"
+            } else if multi {
+                "tee"
+            } else {
+                "flv"
+            },
             &dest,
         ]);
         Self::output(&mut c);
@@ -310,12 +347,24 @@ impl Studio {
             .spawn()
             .map_err(|_| "No se pudo iniciar ffmpeg.exe. Debe estar junto al programa.")?;
         let audio = desktop.map(|d| d.feed(child.stdin.take().unwrap()));
-        let image = preview::read(&mut child, self.vertical);
+        let image = preview::read(&mut child, self.vertical, false, self.repaint.clone());
         let out = child.stderr.take().unwrap();
         let frames = Arc::new(AtomicU64::new(0));
         let count = frames.clone();
+        let failed = Arc::new(AtomicU64::new(0));
+        let failures = failed.clone();
         thread::spawn(move || {
             for line in BufReader::new(out).lines().map_while(Result::ok) {
+                if multi && line.contains("failed") {
+                    if let Some(i) = line
+                        .split_once("Slave muxer #")
+                        .and_then(|(_, s)| s.split_whitespace().next())
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .filter(|i| *i < 4)
+                    {
+                        failures.fetch_or(1 << i, Ordering::Relaxed);
+                    }
+                }
                 if let Some(db) = line
                     .strip_prefix("lavfi.astats.Overall.Peak_level=")
                     .and_then(|v| v.parse::<f32>().ok())
@@ -331,11 +380,13 @@ impl Studio {
             }
         });
         Ok(Session {
+            rehearsal,
             image,
             audio,
             level,
             child,
             frames,
+            failed,
             stop: None,
             file,
         })
@@ -358,7 +409,9 @@ impl eframe::App for Studio {
             } else {
                 format!(
                     "{} · {:02}:{:02}",
-                    if s.file.is_some() {
+                    if s.rehearsal {
+                        "Ensayo local"
+                    } else if s.file.is_some() {
                         "Grabando"
                     } else {
                         "Enviando"
@@ -371,10 +424,15 @@ impl eframe::App for Studio {
                 self.message = if code.success() && n > 0 && s.stop.is_some() {
                     match &s.file {
                         Some(name) => format!("Guardado junto al programa como {name}"),
+                        None if s.rehearsal => {
+                            "Ensayo finalizado. No se publicó ni se guardó vídeo.".into()
+                        }
                         None => "Transmisión finalizada.".into(),
                     }
                 } else if self.nvenc && n == 0 {
                     "No arrancó. Prueba CPU · x264 y revisa el audio y el destino.".into()
+                } else if s.rehearsal {
+                    "No se pudo completar el ensayo. Comprueba la cámara, el audio y el codificador.".into()
                 } else if s.file.is_some() {
                     "Falló la grabación. Revisa la captura, el micrófono y el espacio disponible."
                         .into()
@@ -396,15 +454,8 @@ impl eframe::App for Studio {
  ui.horizontal(|ui|{ui.heading(RichText::new("Rust Studio").size(26.).strong().color(Color32::WHITE));ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.colored_label(GREEN,status);});});
  ui.label(format!("Escritorio completo  /  {} FPS  /  H.264",self.fps()));
  ui.separator();
- ui.add_enabled_ui(self.session.is_none(),|ui|{
- ui.strong("Destino del directo");
- ui.horizontal_wrapped(|ui|{for (i,name) in SERVICES.iter().enumerate(){
- if ui.selectable_value(&mut self.service,i,*name).changed(){self.key.clear();self.server=SERVERS[i].into();self.vertical=i==2;self.message.clear();}
- }});
- ui.label("Servidor");
- ui.add(egui::TextEdit::singleline(&mut self.server).hint_text("Pega la URL RTMP o RTMPS de la plataforma").desired_width(f32::INFINITY));
- ui.label("Clave de transmisión");
- ui.add(egui::TextEdit::singleline(&mut self.key).password(true).hint_text("Pega tu clave aquí").desired_width(f32::INFINITY));
+ if self.session.is_none(){
+ self.routes.ui(ui);
  ui.separator();
  ui.horizontal_wrapped(|ui|{
  ui.selectable_value(&mut self.hd,false,"720p");ui.selectable_value(&mut self.hd,true,"1080p");ui.separator();
@@ -419,24 +470,31 @@ impl eframe::App for Studio {
  ui.horizontal(|ui|{ui.checkbox(&mut self.desktop,"Audio del escritorio");if ui.button("Actualizar micrófonos").clicked(){self.mics=devices("audio");self.mic=0;}});
 
  egui::ComboBox::from_id_salt("mic").width(ui.available_width()).selected_text(&self.mics[self.mic]).show_ui(ui,|ui|{for (i,m) in self.mics.iter().enumerate(){ui.selectable_value(&mut self.mic,i,m);}});
- });
+ ui.collapsing("Chat unificado",|ui|self.chat.ui(ui));
+ }else{
+ if self.session.as_ref().is_some_and(|s|!s.rehearsal && s.file.is_none()){ui.label(format!("Destinos · {}",self.routes.names()));
+ let failed=self.routes.failed_names(self.session.as_ref().unwrap().failed.load(Ordering::Relaxed));
+ if !failed.is_empty(){ui.colored_label(Color32::LIGHT_RED,format!("Error de envío · {failed}"));}}
+ self.chat.ui(ui);
+ }
  if let Some(s)=&self.session{
  ctx.request_repaint_after(Duration::from_millis(150));
  let peak=s.level.swap(0,Ordering::Relaxed);
  ui.add(egui::ProgressBar::new(peak as f32/60.).fill(if peak>=58{Color32::LIGHT_RED}else{GREEN}).text(if peak==0{"Sin señal".into()}else{format!("Audio  {} dBFS",peak as i64-60)}));
  }else if !self.desktop && self.mic==0 {ui.colored_label(Color32::GOLD,"Sin audio. Activa el escritorio o elige un micrófono.");}
 
- ui.label("Se verá todo el escritorio. Cierra datos privados y minimiza esta ventana al comenzar.");
+ if self.session.as_ref().is_some_and(|s|s.rehearsal){ui.colored_label(GREEN,"ENSAYO LOCAL · Sin publicar ni guardar vídeo");}else{ui.label("Se captura todo el escritorio. Cierra los datos privados antes de emitir.");}
  let w=ui.available_width();
  if let Some(s)=&mut self.session{
  if ui.add_sized([w,42.],egui::Button::new("Detener").fill(Color32::from_rgb(168,48,67))).clicked(){s.finish()}
  }else{
  let mut action=None;
+ if ui.add_sized([w,38.],egui::Button::new("Ensayar directo · sin publicar").fill(Color32::from_rgb(43,75,119))).clicked(){action=Some(Mode::Rehearse)}
  ui.horizontal(|ui|{
- if ui.add_sized([w*0.4,42.],egui::Button::new("Grabar prueba")).clicked(){action=Some(true)}
- if ui.add_sized([w*0.6-8.,42.],egui::Button::new(RichText::new("Iniciar directo").strong().color(Color32::BLACK)).fill(GREEN)).clicked(){action=Some(false)}
+ if ui.add_sized([w*0.4,42.],egui::Button::new("Grabar prueba")).clicked(){action=Some(Mode::Record)}
+ if ui.add_sized([w*0.6-8.,42.],egui::Button::new(RichText::new(format!("Iniciar directo ({})",self.routes.count())).strong().color(Color32::BLACK)).fill(GREEN)).clicked(){action=Some(Mode::Live)}
  });
- if let Some(local)=action{self.monitor=None; self.want_preview=false;self.texture=None;match self.start(local){Ok(s)=>{self.session=Some(s);self.message.clear();ctx.request_repaint()},Err(msg)=>self.message=msg.into()}}
+ if let Some(local)=action{self.monitor=None; self.want_preview=false;self.texture=None;match self.start(local){Ok(s)=>{if s.rehearsal{self.chat.demo()}else if self.chat.demo{self.chat.disconnect()}self.session=Some(s);self.message.clear();ctx.request_repaint()},Err(msg)=>self.message=msg.into()}}
  }
  ui.label(&self.message);
  });
@@ -467,8 +525,13 @@ fn main() -> eframe::Result {
                 }
             }
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            let demo = std::env::args().any(|arg| arg == "--ensayo");
             Ok(Box::new(Studio {
-                server: SERVERS[0].into(),
+                repaint: Some(cc.egui_ctx.clone()),
+                camera: usize::from(demo),
+                want_preview: demo,
+                editing: demo,
+
                 mics: devices("audio"),
                 cameras: devices("video"),
                 nvenc: true,
@@ -483,15 +546,62 @@ mod tests {
     use super::*;
     #[test]
     #[ignore = "Captures desktop to memory only"]
+    fn preview_rates() {
+        let mut app = Studio {
+            camera: 1,
+            ..Default::default()
+        };
+        for index in [0, 6] {
+            app.fps_index = index;
+            let monitor = app.monitor().unwrap();
+            let start = Instant::now();
+            while monitor.image.lock().unwrap().is_none() {
+                assert!(start.elapsed() < Duration::from_secs(8), "no preview");
+                thread::sleep(Duration::from_millis(5));
+            }
+            thread::sleep(Duration::from_secs(1));
+            let start = Instant::now();
+            let initial = monitor.image.frames.load(Ordering::Relaxed);
+            thread::sleep(Duration::from_secs(3));
+            let n = monitor.image.frames.load(Ordering::Relaxed) - initial;
+            let measured = n as f64 / start.elapsed().as_secs_f64();
+            eprintln!("Requested {} FPS, received {:.1} FPS", app.fps(), measured);
+            assert!((measured - app.fps() as f64).abs() < app.fps() as f64 * 0.15);
+        }
+    }
+    #[test]
+    #[ignore = "Captures desktop to memory only"]
     fn before_stream() {
         let app = Studio {
-            camera: 1,
+            camera: 2,
             vertical: true,
             ..Default::default()
         };
         let m = app.monitor().unwrap();
         thread::sleep(Duration::from_secs(3));
-        assert_eq!(m.image.lock().unwrap().as_ref().unwrap().size, [288, 512]);
+        assert_eq!(m.image.lock().unwrap().as_ref().unwrap().size, [288, 674]);
+    }
+    #[test]
+    #[ignore = "Uses desktop and test camera without publishing"]
+    fn rehearsal() {
+        let app = Studio {
+            camera: 1,
+            fps_index: 6,
+
+            nvenc: true,
+            ..Default::default()
+        };
+        let mut s = app.start(Mode::Rehearse).unwrap();
+        thread::sleep(Duration::from_secs(6));
+        let frames = s.frames.load(Ordering::Relaxed);
+        let delivered = s.image.frames.load(Ordering::Relaxed);
+        eprintln!("Ensayo a 60 FPS: {delivered} en vista previa y {frames} en el último informe del codificador");
+        assert!(delivered > 180 && delivered.abs_diff(frames) < 90);
+        assert!(
+            s.rehearsal && s.file.is_none() && frames > 60 && s.image.lock().unwrap().is_some(),
+            "frames {frames}"
+        );
+        s.finish();
     }
     #[test]
     fn addresses() {
@@ -505,47 +615,55 @@ mod tests {
     #[test]
     #[ignore = "Captures desktop to a local discard sink for a few seconds"]
     fn loopback() {
-        let server = "rtmp://127.0.0.1:19485/live";
-        let mut listener = ff()
-            .args([
-                "-loglevel",
-                "error",
-                "-listen",
-                "1",
-                "-i",
-                &format!("{server}/test"),
-                "-f",
-                "null",
-                "-",
-            ])
-            .stdin(Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut listeners = (19485..=19488)
+            .map(|port| {
+                let server = format!("rtmp://127.0.0.1:{port}/live");
+                ff().args([
+                    "-loglevel",
+                    "error",
+                    "-listen",
+                    "1",
+                    "-i",
+                    &format!("{server}/test"),
+                    "-map",
+                    "0:v",
+                    "-map",
+                    "0:a",
+                    "-f",
+                    "null",
+                    "-",
+                ])
+                .stdin(Stdio::null())
+                .spawn()
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
         thread::sleep(Duration::from_millis(700));
         let app = Studio {
-            server: server.into(),
-            key: "test".into(),
+            routes: destinations::Destinations::test_routes(4),
             vertical: true,
             desktop: true,
             nvenc: true,
             crop: true,
             ..Default::default()
         };
-        let mut s = app.start(false).unwrap();
+        let mut s = app.start(Mode::Live).unwrap();
         thread::sleep(Duration::from_secs(7));
         let frames = s.frames.load(Ordering::Relaxed);
         s.finish();
         drop(s);
         thread::sleep(Duration::from_millis(600));
-        let result = listener.try_wait().unwrap();
-        if result.is_none() {
-            let _ = listener.kill();
-            let _ = listener.wait();
+        for listener in &mut listeners {
+            let result = listener.try_wait().unwrap();
+            if result.is_none() {
+                let _ = listener.kill();
+                let _ = listener.wait();
+            }
+            assert!(
+                frames > 150 && result.is_some_and(|r| r.success()),
+                "{frames} frames, {result:?}"
+            );
         }
-        assert!(
-            frames > 150 && result.is_some_and(|r| r.success()),
-            "{frames} frames, {result:?}"
-        );
     }
     #[test]
     #[ignore = "Requires WASAPI output device"]
@@ -553,11 +671,16 @@ mod tests {
         let app = Studio {
             desktop: true,
             mic: 1,
-            camera: 1,
+            camera: 2,
+            placement: placement::Placement {
+                x: 0.1,
+                y: 0.1,
+                width: 0.4,
+            },
             fps_index: 6,
             ..Default::default()
         };
-        let mut s = app.start(true).unwrap();
+        let mut s = app.start(Mode::Record).unwrap();
         let file = std::env::current_exe()
             .unwrap()
             .with_file_name(s.file.as_ref().unwrap());
@@ -567,7 +690,7 @@ mod tests {
             .lock()
             .unwrap()
             .as_ref()
-            .is_some_and(|im| im[(450, 230)].r() > 200 && im[(450, 230)].g() < 40);
+            .is_some_and(|im| im[(130, 70)].r() > 200 && im[(130, 70)].g() < 40);
         let peak = s.level.load(Ordering::Relaxed);
         s.finish();
         drop(s);
@@ -589,7 +712,7 @@ mod tests {
             .arg(&file)
             .args([
                 "-vf",
-                "crop=4:4:1124:574,format=rgb24",
+                "crop=4:4:324:174,format=rgb24",
                 "-frames:v",
                 "1",
                 "-f",
