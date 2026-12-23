@@ -1,0 +1,36 @@
+# Compilación, distribución y dependencias locales
+/target/
+/Studio/
+/vendor/
+*.exe
+*.dll
+*.zip
+*.7z
+
+# Grabaciones y diagnósticos
+*.mp4
+*.mkv
+*.flv
+*.mov
+*.webm
+*.log
+*.tmp
+*.pdb
+
+# Configuración privada y credenciales
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.pfx
+/secrets.*
+/settings.local.*
+
+# Editores y sistema
+/.idea/
+/.vscode/
+*.swp
+Thumbs.db
+Desktop.ini
+.DS_Store
