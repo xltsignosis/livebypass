@@ -43,6 +43,18 @@ impl Placement {
         self.x = ((rect.left() - canvas.left()) / space.x.max(0.01)).clamp(0., 1.);
         self.y = ((rect.top() - canvas.top()) / space.y.max(0.01)).clamp(0., 1.);
     }
+    fn snap(&mut self, canvas: Rect) {
+        let space = canvas.size() - self.rect(canvas).size();
+        for (v, range) in [(&mut self.x, space.x), (&mut self.y, space.y)] {
+            if range <= 0. {
+                continue;
+            }
+            let target = (*v * 2.).round() * 0.5;
+            if (*v - target).abs() * range <= 6. {
+                *v = target
+            }
+        }
+    }
     fn resized(canvas: Rect, anchor: egui::Pos2, point: egui::Pos2, dir: Vec2) -> Rect {
         let limit = Vec2::new(
             if dir.x > 0. {
@@ -76,9 +88,46 @@ impl Placement {
             let body = ui
                 .interact(r, id, Sense::drag())
                 .on_hover_cursor(CursorIcon::Grab);
+            if !ui.ctx().wants_keyboard_input() && !body.dragged() {
+                let delta = ui.input(|i| {
+                    let key = |k| i.key_pressed(k) as u8 as f32;
+                    Vec2::new(
+                        key(egui::Key::ArrowRight) - key(egui::Key::ArrowLeft),
+                        key(egui::Key::ArrowDown) - key(egui::Key::ArrowUp),
+                    ) * (if i.modifiers.shift { 10. } else { 1. })
+                });
+                if delta != Vec2::ZERO {
+                    self.set_rect(canvas, r.translate(delta));
+                }
+            }
             if body.dragged() {
                 ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
-                self.set_rect(canvas, r.translate(body.drag_delta()));
+                let origin = if body.drag_started() {
+                    ui.data_mut(|d| d.insert_temp(id.with("start"), r));
+                    r
+                } else {
+                    ui.data(|d| d.get_temp::<Rect>(id.with("start")))
+                        .unwrap_or(r)
+                };
+                let delta =
+                    ui.input(
+                        |i| match (i.pointer.press_origin(), i.pointer.interact_pos()) {
+                            (Some(p), Some(q)) => q - p,
+                            _ => Vec2::ZERO,
+                        },
+                    );
+                self.set_rect(canvas, origin.translate(delta));
+                if !ui.input(|i| i.modifiers.shift) {
+                    self.snap(canvas);
+                    if self.x == 0.5 {
+                        ui.painter()
+                            .vline(canvas.center().x, canvas.y_range(), (1., GREEN));
+                    }
+                    if self.y == 0.5 {
+                        ui.painter()
+                            .hline(canvas.x_range(), canvas.center().y, (1., GREEN));
+                    }
+                }
             }
             let corners = [
                 r.left_top(),
@@ -126,6 +175,20 @@ impl Placement {
 mod tests {
     use super::*;
     use egui::pos2;
+    #[test]
+    fn align_near_guides() {
+        let canvas = Rect::from_min_size(pos2(0., 0.), Vec2::new(640., 360.));
+        let mut p = Placement {
+            x: 0.49,
+            y: 0.99,
+            width: 0.3,
+        };
+        p.snap(canvas);
+        assert_eq!((p.x, p.y), (0.5, 1.));
+        p.x = 0.4;
+        p.snap(canvas);
+        assert_eq!(p.x, 0.4);
+    }
     #[test]
     fn bounds() {
         for vertical in [true, false] {

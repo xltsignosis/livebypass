@@ -1,9 +1,12 @@
 #![windows_subsystem = "windows"]
 mod audio;
+mod capture;
 mod chat;
 mod destinations;
 mod placement;
 mod preview;
+mod source;
+mod workspace;
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Record,
@@ -89,12 +92,15 @@ fn endpoint(server: &str, key: &str) -> Option<String> {
     ))
 }
 struct Session {
+    _capture: Option<capture::Capture>,
+    dual: bool,
     rehearsal: bool,
     image: preview::Picture,
     child: Child,
     audio: Option<audio::AudioHandle>,
     level: Arc<AtomicU64>,
     frames: Arc<AtomicU64>,
+    actual_fps: Arc<AtomicU64>,
     failed: Arc<AtomicU64>,
     stop: Option<Instant>,
     file: Option<String>,
@@ -125,13 +131,24 @@ impl Drop for Session {
 }
 #[derive(Default)]
 struct Studio {
+    tab: usize,
+    review: bool,
+    dark_since: Option<Instant>,
+    meter: u64,
+    meter_time: Option<Instant>,
     editing: bool,
     placement: placement::Placement,
+    portrait_placement: placement::Placement,
     fps_index: usize,
     monitor: Option<preview::Monitor>,
     texture: Option<egui::TextureHandle>,
     want_preview: bool,
-    settings: (bool, bool, bool, usize, usize),
+    settings: (bool, bool, bool, usize, usize, isize, usize),
+    preview_width: usize,
+    full_preview: bool,
+    source: source::Source,
+    legacy: bool,
+    preview_error: String,
     repaint: Option<egui::Context>,
     cameras: Vec<String>,
     camera: usize,
@@ -151,20 +168,29 @@ impl Studio {
     fn fps(&self) -> u64 {
         [30, 15, 24, 25, 48, 50, 60][self.fps_index]
     }
-    fn filter(&self) -> String {
+    fn bitrate(&self) -> u32 {
+        match (self.hd, self.fps() > 30) {
+            (true, true) => 6000,
+            (true, false) => 5500,
+            (false, true) => 4500,
+            _ => 3000,
+        }
+    }
+    fn filter(&self, vertical: bool) -> String {
         let (mut w, mut h) = if self.hd { (1920, 1080) } else { (1280, 720) };
-        if self.vertical {
+        if vertical {
             std::mem::swap(&mut w, &mut h)
         }
-        if self.vertical && self.crop {
-            format!("crop=w='min(iw,ih*9/16)':h='min(ih,iw*16/9)',scale={w}:{h}:flags=fast_bilinear,setsar=1,format=yuv420p")
+        if vertical && self.crop {
+            format!("crop=w='min(iw,ih*9/16)':h='min(ih,iw*16/9)',scale={w}:{h}:flags=lanczos,setsar=1,format=yuv420p")
         } else {
-            format!("scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=fast_bilinear,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p")
+            format!("scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p")
         }
     }
     fn start(&self, mode: Mode) -> Result<Session, &'static str> {
         let local = mode == Mode::Record;
         let rehearsal = mode == Mode::Rehearse;
+        let dual = self.routes.dual && !local;
         let file = local.then(|| {
             format!(
                 "Prueba-{}.mp4",
@@ -198,18 +224,22 @@ impl Studio {
             "-thread_queue_size",
             "2",
         ]);
-        if cfg!(test) && local {
-            c.args(["-re", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30"]);
-        } else {
+        let capture = if cfg!(test) && local {
             c.args([
+                "-re",
                 "-f",
-                "gdigrab",
-                "-framerate",
-                &self.fps().to_string(),
+                "lavfi",
                 "-i",
-                "desktop",
+                if self.hd {
+                    "testsrc2=size=1920x1080:rate=30"
+                } else {
+                    "testsrc2=size=1280x720:rate=30"
+                },
             ]);
-        }
+            None
+        } else {
+            self.capture_input(&mut c)?
+        };
         let desktop = if self.desktop {
             let d = audio::Desktop::open()?;
             c.args([
@@ -245,17 +275,15 @@ impl Studio {
                 &format!("audio={}", self.mics[self.mic]),
             ]);
         }
-        let rate = match (self.hd, self.fps() > 30) {
-            (true, true) => "6000k",
-            (true, false) => "5500k",
-            (false, true) => "4500k",
-            _ => "3000k",
-        };
-        self.video(&mut c, &self.filter(), false);
+        let rate = format!("{}k", self.bitrate());
+        self.video(&mut c, false, dual);
         if self.desktop {
             c.arg("-shortest");
         }
         c.args(["-map", "[main]"]);
+        if dual {
+            c.args(["-map", "[portrait]"]);
+        }
         let meter = r"astats=metadata=1:reset=1:measure_perchannel=none:measure_overall=Peak_level,ametadata=print:key=lavfi.astats.Overall.Peak_level:file='pipe\:2':direct=1";
         if self.desktop && self.mic != 0 {
             c.args([
@@ -273,7 +301,7 @@ impl Studio {
                 "-c:v",
                 "h264_nvenc",
                 "-preset",
-                "p3",
+                if local { "p5" } else { "p3" },
                 "-tune",
                 "ll",
                 "-zerolatency",
@@ -281,7 +309,7 @@ impl Studio {
                 "-delay",
                 "0",
                 "-rc",
-                "cbr",
+                if local { "constqp" } else { "cbr" },
                 "-bf",
                 "0",
             ]);
@@ -298,6 +326,9 @@ impl Studio {
             ]);
         }
         let multi = mode == Mode::Live && self.routes.count() > 1;
+        if dual && rehearsal {
+            c.args(["-flags:v", "+global_header", "-flags:a", "+global_header"]);
+        }
         if multi {
             c.args([
                 "-flags:v",
@@ -307,18 +338,21 @@ impl Studio {
                 "-use_fifo",
                 "1",
                 "-fifo_options",
-                "queue_size=90:drop_pkts_on_overflow=1",
+                "queue_size=90:drop_pkts_on_overflow=1:attempt_recovery=1:max_recovery_attempts=3:recovery_wait_time=3:restart_with_keyframe=1",
             ]);
+        }
+        if local {
+            if self.nvenc {
+                c.args(["-qp", "18"]);
+            } else {
+                c.args(["-crf", "18"]);
+            }
+        } else {
+            c.args(["-b:v", &rate, "-maxrate", &rate, "-bufsize", &rate]);
         }
         c.args([
             "-g",
             &(self.fps() * 2).to_string(),
-            "-b:v",
-            rate,
-            "-maxrate",
-            rate,
-            "-bufsize",
-            rate,
             "-c:a",
             "aac",
             "-ar",
@@ -330,6 +364,8 @@ impl Studio {
             "-f",
             if local {
                 "mp4"
+            } else if dual && rehearsal {
+                "null"
             } else if multi {
                 "tee"
             } else {
@@ -346,11 +382,16 @@ impl Studio {
             .stdin(Stdio::piped())
             .spawn()
             .map_err(|_| "No se pudo iniciar ffmpeg.exe. Debe estar junto al programa.")?;
+        if let Some(window) = &capture {
+            let _ = window.client.send(child.id());
+        }
         let audio = desktop.map(|d| d.feed(child.stdin.take().unwrap()));
-        let image = preview::read(&mut child, self.vertical, false, self.repaint.clone());
+        let image = preview::read(&mut child, self.layout(false, dual), self.repaint.clone());
         let out = child.stderr.take().unwrap();
         let frames = Arc::new(AtomicU64::new(0));
         let count = frames.clone();
+        let actual_fps = Arc::new(AtomicU64::new(0));
+        let measured = actual_fps.clone();
         let failed = Arc::new(AtomicU64::new(0));
         let failures = failed.clone();
         thread::spawn(move || {
@@ -364,6 +405,12 @@ impl Studio {
                     {
                         failures.fetch_or(1 << i, Ordering::Relaxed);
                     }
+                }
+                if let Some(v) = line
+                    .strip_prefix("fps=")
+                    .and_then(|s| s.trim().parse::<f64>().ok())
+                {
+                    measured.store((v * 10.).round() as u64, Ordering::Relaxed);
                 }
                 if let Some(db) = line
                     .strip_prefix("lavfi.astats.Overall.Peak_level=")
@@ -380,12 +427,15 @@ impl Studio {
             }
         });
         Ok(Session {
+            _capture: capture,
+            dual,
             rehearsal,
             image,
             audio,
             level,
             child,
             frames,
+            actual_fps,
             failed,
             stop: None,
             file,
@@ -445,60 +495,7 @@ impl eframe::App for Studio {
                 status = "En espera".into();
             }
         }
-        self.panel(ctx);
-        egui::CentralPanel::default().frame(egui::Frame::none().fill(Color32::from_rgb(17,21,31)).inner_margin(24.)).show(ctx,|ui|{
- egui::ScrollArea::vertical().show(ui,|ui|{
- ui.spacing_mut().item_spacing=Vec2::new(8.,10.);
- ui.spacing_mut().button_padding=Vec2::new(12.,8.);
- ui.visuals_mut().selection.bg_fill=Color32::from_rgb(24,106,97);
- ui.horizontal(|ui|{ui.heading(RichText::new("Rust Studio").size(26.).strong().color(Color32::WHITE));ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.colored_label(GREEN,status);});});
- ui.label(format!("Escritorio completo  /  {} FPS  /  H.264",self.fps()));
- ui.separator();
- if self.session.is_none(){
- self.routes.ui(ui);
- ui.separator();
- ui.horizontal_wrapped(|ui|{
- ui.selectable_value(&mut self.hd,false,"720p");ui.selectable_value(&mut self.hd,true,"1080p");ui.separator();
- ui.selectable_value(&mut self.vertical,false,"Horizontal");ui.selectable_value(&mut self.vertical,true,"Vertical");
- });
- ui.horizontal_wrapped(|ui|{ui.label("FPS");for i in [1,2,3,0,4,5,6]{ui.selectable_value(&mut self.fps_index,i,[30,15,24,25,48,50,60][i].to_string());}});
- if self.vertical{ui.checkbox(&mut self.crop,"Rellenar pantalla vertical recortando los lados");}
- ui.horizontal_wrapped(|ui|{
- ui.selectable_value(&mut self.nvenc,false,"CPU · x264");
- ui.selectable_value(&mut self.nvenc,true,"GPU · NVIDIA NVENC");
- });
- ui.horizontal(|ui|{ui.checkbox(&mut self.desktop,"Audio del escritorio");if ui.button("Actualizar micrófonos").clicked(){self.mics=devices("audio");self.mic=0;}});
-
- egui::ComboBox::from_id_salt("mic").width(ui.available_width()).selected_text(&self.mics[self.mic]).show_ui(ui,|ui|{for (i,m) in self.mics.iter().enumerate(){ui.selectable_value(&mut self.mic,i,m);}});
- ui.collapsing("Chat unificado",|ui|self.chat.ui(ui));
- }else{
- if self.session.as_ref().is_some_and(|s|!s.rehearsal && s.file.is_none()){ui.label(format!("Destinos · {}",self.routes.names()));
- let failed=self.routes.failed_names(self.session.as_ref().unwrap().failed.load(Ordering::Relaxed));
- if !failed.is_empty(){ui.colored_label(Color32::LIGHT_RED,format!("Error de envío · {failed}"));}}
- self.chat.ui(ui);
- }
- if let Some(s)=&self.session{
- ctx.request_repaint_after(Duration::from_millis(150));
- let peak=s.level.swap(0,Ordering::Relaxed);
- ui.add(egui::ProgressBar::new(peak as f32/60.).fill(if peak>=58{Color32::LIGHT_RED}else{GREEN}).text(if peak==0{"Sin señal".into()}else{format!("Audio  {} dBFS",peak as i64-60)}));
- }else if !self.desktop && self.mic==0 {ui.colored_label(Color32::GOLD,"Sin audio. Activa el escritorio o elige un micrófono.");}
-
- if self.session.as_ref().is_some_and(|s|s.rehearsal){ui.colored_label(GREEN,"ENSAYO LOCAL · Sin publicar ni guardar vídeo");}else{ui.label("Se captura todo el escritorio. Cierra los datos privados antes de emitir.");}
- let w=ui.available_width();
- if let Some(s)=&mut self.session{
- if ui.add_sized([w,42.],egui::Button::new("Detener").fill(Color32::from_rgb(168,48,67))).clicked(){s.finish()}
- }else{
- let mut action=None;
- if ui.add_sized([w,38.],egui::Button::new("Ensayar directo · sin publicar").fill(Color32::from_rgb(43,75,119))).clicked(){action=Some(Mode::Rehearse)}
- ui.horizontal(|ui|{
- if ui.add_sized([w*0.4,42.],egui::Button::new("Grabar prueba")).clicked(){action=Some(Mode::Record)}
- if ui.add_sized([w*0.6-8.,42.],egui::Button::new(RichText::new(format!("Iniciar directo ({})",self.routes.count())).strong().color(Color32::BLACK)).fill(GREEN)).clicked(){action=Some(Mode::Live)}
- });
- if let Some(local)=action{self.monitor=None; self.want_preview=false;self.texture=None;match self.start(local){Ok(s)=>{if s.rehearsal{self.chat.demo()}else if self.chat.demo{self.chat.disconnect()}self.session=Some(s);self.message.clear();ctx.request_repaint()},Err(msg)=>self.message=msg.into()}}
- }
- ui.label(&self.message);
- });
- });
+        self.workspace(ctx, &status);
     }
 }
 fn main() -> eframe::Result {
@@ -506,7 +503,7 @@ fn main() -> eframe::Result {
         "Rust Studio",
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
-                .with_inner_size([1050., 775.])
+                .with_inner_size([1160., 750.])
                 .with_min_inner_size([830., 590.]),
             ..Default::default()
         },
@@ -524,7 +521,7 @@ fn main() -> eframe::Result {
                     }
                 }
             }
-            cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            workspace::style(&cc.egui_ctx);
             let demo = std::env::args().any(|arg| arg == "--ensayo");
             Ok(Box::new(Studio {
                 repaint: Some(cc.egui_ctx.clone()),
@@ -579,7 +576,7 @@ mod tests {
         };
         let m = app.monitor().unwrap();
         thread::sleep(Duration::from_secs(3));
-        assert_eq!(m.image.lock().unwrap().as_ref().unwrap().size, [288, 674]);
+        assert_eq!(m.image.lock().unwrap().as_ref().unwrap().size, [540, 1264]);
     }
     #[test]
     #[ignore = "Uses desktop and test camera without publishing"]
@@ -587,7 +584,11 @@ mod tests {
         let app = Studio {
             camera: 1,
             fps_index: 6,
-
+            routes: {
+                let mut r = destinations::Destinations::default();
+                r.dual = true;
+                r
+            },
             nvenc: true,
             ..Default::default()
         };
@@ -595,6 +596,7 @@ mod tests {
         thread::sleep(Duration::from_secs(6));
         let frames = s.frames.load(Ordering::Relaxed);
         let delivered = s.image.frames.load(Ordering::Relaxed);
+        assert_eq!(s.image.lock().unwrap().as_ref().unwrap().size, [1264, 540]);
         eprintln!("Ensayo a 60 FPS: {delivered} en vista previa y {frames} en el último informe del codificador");
         assert!(delivered > 180 && delivered.abs_diff(frames) < 90);
         assert!(
@@ -620,7 +622,8 @@ mod tests {
                 let server = format!("rtmp://127.0.0.1:{port}/live");
                 ff().args([
                     "-loglevel",
-                    "error",
+                    "info",
+                    "-nostats",
                     "-listen",
                     "1",
                     "-i",
@@ -634,13 +637,19 @@ mod tests {
                     "-",
                 ])
                 .stdin(Stdio::null())
+                .stderr(Stdio::piped())
                 .spawn()
                 .unwrap()
             })
             .collect::<Vec<_>>();
         thread::sleep(Duration::from_millis(700));
         let app = Studio {
-            routes: destinations::Destinations::test_routes(4),
+            routes: {
+                let mut r = destinations::Destinations::test_routes(4);
+                r.dual = true;
+                r
+            },
+            camera: 2,
             vertical: true,
             desktop: true,
             nvenc: true,
@@ -653,17 +662,65 @@ mod tests {
         s.finish();
         drop(s);
         thread::sleep(Duration::from_millis(600));
-        for listener in &mut listeners {
+        for (i, listener) in listeners.iter_mut().enumerate() {
             let result = listener.try_wait().unwrap();
             if result.is_none() {
                 let _ = listener.kill();
                 let _ = listener.wait();
             }
+            let mut log = String::new();
+            std::io::Read::read_to_string(&mut listener.stderr.take().unwrap(), &mut log).unwrap();
+            let resolution = if i == 2 { "720x1280" } else { "1280x720" };
+            assert!(
+                log.contains(resolution) && log.contains("Audio: aac"),
+                "Destino {i} sin {resolution} o audio AAC: {log}"
+            );
             assert!(
                 frames > 150 && result.is_some_and(|r| r.success()),
                 "{frames} frames, {result:?}"
             );
         }
+    }
+    #[test]
+    #[ignore = "Requires NVENC and FFmpeg, uses a synthetic Full HD test pattern"]
+    fn full_hd_recording() {
+        let app = Studio {
+            hd: true,
+            full_preview: true,
+            nvenc: true,
+            ..Default::default()
+        };
+        let mut session = app.start(Mode::Record).unwrap();
+        let file = std::env::current_exe()
+            .unwrap()
+            .with_file_name(session.file.as_ref().unwrap());
+        thread::sleep(Duration::from_secs(4));
+        let dimensions = session.image.lock().unwrap().as_ref().map(|img| img.size);
+        let count = session.image.frames.load(Ordering::Relaxed);
+        session.finish();
+        drop(session);
+        let probe = ff()
+            .arg("-i")
+            .arg(&file)
+            .args(["-frames:v", "1", "-f", "null", "-"])
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&probe.stderr);
+        eprintln!(
+            "Preview {dimensions:?}, {count} frames. {}",
+            log.lines()
+                .find(|line| line.contains("Video: h264"))
+                .unwrap_or("missing H264")
+        );
+        if probe.status.success() {
+            std::fs::remove_file(file).unwrap();
+        }
+        assert!(
+            probe.status.success() && log.contains("1920x1080") && log.contains("Video: h264"),
+            "{log}"
+        );
+        assert_eq!(dimensions, Some([1920, 1080]));
+        assert!(count > 30);
     }
     #[test]
     #[ignore = "Requires WASAPI output device"]
@@ -690,7 +747,7 @@ mod tests {
             .lock()
             .unwrap()
             .as_ref()
-            .is_some_and(|im| im[(130, 70)].r() > 200 && im[(130, 70)].g() < 40);
+            .is_some_and(|im| im[(244, 131)].r() > 200 && im[(244, 131)].g() < 40);
         let peak = s.level.load(Ordering::Relaxed);
         s.finish();
         drop(s);

@@ -1,0 +1,416 @@
+use super::*;
+use egui::{Button, Frame, Stroke};
+
+const PANEL: Color32 = Color32::from_rgb(24, 29, 39);
+pub fn style(ctx: &egui::Context) {
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = PANEL;
+    v.override_text_color = None;
+    v.widgets.inactive.bg_fill = Color32::from_rgb(44, 52, 68);
+    v.widgets.inactive.weak_bg_fill = v.widgets.inactive.bg_fill;
+    v.widgets.inactive.fg_stroke.color = Color32::from_rgb(215, 223, 237);
+    v.widgets.noninteractive.fg_stroke.color = Color32::from_rgb(190, 201, 218);
+    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(62, 75, 94);
+    v.selection.bg_fill = Color32::from_rgb(26, 102, 88);
+    v.selection.stroke = Stroke::new(1_f32, Color32::WHITE);
+    ctx.set_visuals(v);
+    ctx.style_mut(|s| {
+        s.spacing.item_spacing = Vec2::new(7., 9.);
+        s.spacing.button_padding = Vec2::new(10., 7.);
+        s.spacing.interact_size.y = 28.;
+    });
+}
+fn section(ui: &mut egui::Ui, title: &str) {
+    ui.add_space(3.);
+    ui.label(RichText::new(title).size(12.).strong().color(GREEN));
+}
+impl Studio {
+    fn settings_ui(&mut self, ui: &mut egui::Ui) {
+        section(ui, "CAPTURA");
+        let selected = self.source.ui(ui);
+        if selected {
+            self.legacy = false;
+        }
+        let changed = self.source.hwnd != 0
+            && ui
+                .checkbox(&mut self.legacy, "Captura compatible (GDI)")
+                .on_hover_text("Usa este modo si Windows no entrega imagen.")
+                .changed();
+        if selected || changed {
+            self.monitor = None;
+            self.texture = None;
+            self.dark_since = None;
+            self.preview_error.clear();
+            self.message.clear();
+            self.want_preview = true;
+            ui.ctx().request_repaint();
+        }
+        if self.vertical {
+            ui.checkbox(&mut self.crop, "Rellenar el lienzo con un recorte central");
+        }
+        ui.separator();
+        section(ui, "CÁMARA");
+        self.camera_controls(ui);
+        ui.separator();
+        section(ui, "AUDIO");
+        ui.checkbox(&mut self.desktop, "Audio del escritorio");
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("mic")
+                .width((ui.available_width() - 78.).max(100.))
+                .truncate()
+                .selected_text(&self.mics[self.mic])
+                .show_ui(ui, |ui| {
+                    for (i, m) in self.mics.iter().enumerate() {
+                        ui.selectable_value(&mut self.mic, i, m);
+                    }
+                });
+            if ui
+                .button("Buscar")
+                .on_hover_text("Actualizar micrófonos")
+                .clicked()
+            {
+                self.mics = devices("audio");
+                self.mic = 0;
+            }
+        });
+        ui.separator();
+        section(ui, "SALIDA DE VÍDEO");
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut self.hd, false, "720p");
+            ui.selectable_value(&mut self.hd, true, "1080p");
+            ui.separator();
+            ui.selectable_value(&mut self.nvenc, false, "CPU · x264");
+            ui.selectable_value(&mut self.nvenc, true, "GPU · NVENC");
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("FPS");
+            ui.spacing_mut().button_padding.x = 8.;
+            for i in [1, 2, 3, 0, 4, 5, 6] {
+                ui.selectable_value(
+                    &mut self.fps_index,
+                    i,
+                    [30, 15, 24, 25, 48, 50, 60][i].to_string(),
+                );
+            }
+        });
+        ui.checkbox(&mut self.full_preview,"Vista previa a resolución completa").on_hover_text("Usa 720p o 1080p incluso si el panel es pequeño. Desactívalo para ajustar el consumo al tamaño de la vista.");
+        if self.routes.dual {
+            ui.weak("Doble lienzo activo. Edita la cámara de cada formato en la vista previa.");
+        }
+    }
+    fn summary(&self) -> String {
+        let count = self.routes.count();
+        let upload = (self.bitrate() + 128) as f32 * count as f32 / 1000.;
+        format!(
+            "{}  ·  {upload:.1} Mbps aprox.",
+            if count == 0 {
+                "Sin destinos".into()
+            } else {
+                self.routes.names()
+            }
+        )
+    }
+    fn review_ui(&mut self, ui: &mut egui::Ui) -> bool {
+        section(ui, "ANTES DE EMITIR");
+        ui.label(self.summary());
+        ui.label(if self.routes.dual {
+            "Se enviarán ambos lienzos."
+        } else if self.vertical {
+            "Salida vertical 9:16"
+        } else {
+            "Salida horizontal 16:9"
+        });
+        let error = self
+            .routes
+            .url()
+            .err()
+            .or_else(|| self.source.input().err());
+        if let Some(e) = error {
+            ui.colored_label(Color32::LIGHT_RED, e);
+        }
+        if !self.desktop && self.mic == 0 {
+            ui.colored_label(Color32::GOLD, "El directo saldrá sin audio.");
+        }
+        if self.camera == 1 {
+            ui.colored_label(Color32::GOLD, "La cámara de prueba será visible.");
+        }
+        if self.source.hwnd == 0 {
+            ui.colored_label(Color32::GOLD, "Se compartirá todo el escritorio.");
+        }
+        if self.texture.is_none() {
+            ui.colored_label(Color32::GOLD, "Comprueba la imagen en la vista previa.");
+        }
+        if self.black_warning() {
+            ui.colored_label(Color32::GOLD, "La fuente parece negra. Revisa la captura.");
+        }
+        ui.add_enabled(
+            error.is_none(),
+            Button::new(
+                RichText::new("Confirmar e iniciar directo")
+                    .strong()
+                    .color(Color32::WHITE),
+            )
+            .fill(Color32::from_rgb(171, 45, 68)),
+        )
+        .clicked()
+    }
+    fn black_warning(&self) -> bool {
+        self.dark_since
+            .is_some_and(|start| start.elapsed() >= Duration::from_secs(2))
+    }
+    fn live_ui(&mut self, ui: &mut egui::Ui) {
+        let s = self.session.as_ref().unwrap();
+        if s.rehearsal {
+            ui.colored_label(GREEN, "Ensayo local · Sin publicar ni guardar");
+        } else if s.file.is_none() {
+            ui.label(self.summary());
+            let failed = self.routes.failed_names(s.failed.load(Ordering::Relaxed));
+            if !failed.is_empty() {
+                ui.colored_label(Color32::LIGHT_RED, format!("Error de envío · {failed}"));
+            }
+        }
+        let fps = s.actual_fps.load(Ordering::Relaxed) as f32 / 10.;
+        if fps > 0. {
+            ui.colored_label(
+                if fps < self.fps() as f32 * 0.9 {
+                    Color32::GOLD
+                } else {
+                    GREEN
+                },
+                format!("Codificación · {fps:.1} de {} FPS", self.fps()),
+            );
+        }
+        if self
+            .meter_time
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(120))
+        {
+            self.meter = s.level.swap(0, Ordering::Relaxed);
+            self.meter_time = Some(Instant::now());
+        }
+        ui.ctx().request_repaint_after(Duration::from_millis(120));
+        ui.add(
+            egui::ProgressBar::new(self.meter as f32 / 60.)
+                .fill(if self.meter >= 58 {
+                    Color32::LIGHT_RED
+                } else {
+                    GREEN
+                })
+                .text(if self.meter == 0 {
+                    "Sin señal".into()
+                } else {
+                    format!("Audio  {} dBFS", self.meter as i64 - 60)
+                }),
+        );
+        ui.separator();
+        self.chat.ui(ui);
+    }
+    fn begin(&mut self, mode: Mode, ctx: &egui::Context) {
+        self.review = false;
+        self.monitor = None;
+        self.want_preview = false;
+        self.texture = None;
+        self.dark_since = None;
+        match self.start(mode) {
+            Ok(s) => {
+                if s.rehearsal {
+                    self.chat.demo()
+                } else if self.chat.demo {
+                    self.chat.disconnect()
+                }
+                self.session = Some(s);
+                self.message.clear();
+                self.meter_time = None;
+            }
+            Err(msg) => self.message = msg.into(),
+        }
+        ctx.request_repaint();
+    }
+    pub fn workspace(&mut self, ctx: &egui::Context, status: &str) {
+        let mut action = None;
+        let busy = self.session.is_some();
+        egui::TopBottomPanel::top("header")
+            .frame(Frame::none().inner_margin(14.).fill(PANEL))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let (mark, _) = ui.allocate_exact_size(Vec2::splat(28.), egui::Sense::hover());
+                    let p = ui.painter();
+                    for (i, h) in [9., 19., 27., 16., 8.].into_iter().enumerate() {
+                        p.rect_filled(
+                            egui::Rect::from_center_size(
+                                mark.center() + egui::vec2(i as f32 * 5.5 - 11., 0.),
+                                egui::vec2(3.5, h),
+                            ),
+                            2.,
+                            GREEN,
+                        );
+                    }
+                    ui.label(
+                        RichText::new("Rust Studio")
+                            .size(23.)
+                            .strong()
+                            .color(Color32::WHITE),
+                    );
+                    ui.separator();
+                    ui.colored_label(GREEN, status);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if let Some(s) = &mut self.session {
+                            if ui
+                                .add_sized(
+                                    [145., 36.],
+                                    Button::new("Detener").fill(Color32::from_rgb(166, 46, 68)),
+                                )
+                                .clicked()
+                            {
+                                s.finish()
+                            }
+                        } else {
+                            if ui
+                                .add_sized(
+                                    [160., 36.],
+                                    Button::new(
+                                        RichText::new(if self.review {
+                                            "Cerrar revisión".into()
+                                        } else {
+                                            format!("Revisar directo ({})", self.routes.count())
+                                        })
+                                        .color(Color32::BLACK)
+                                        .strong(),
+                                    )
+                                    .fill(GREEN),
+                                )
+                                .clicked()
+                            {
+                                self.review = !self.review;
+                                if self.review && self.routes.url().is_err() {
+                                    self.tab = 1;
+                                }
+                            }
+                            if ui
+                                .add_sized([94., 36.], Button::new("Grabar"))
+                                .on_hover_text("Guardar una prueba MP4")
+                                .clicked()
+                            {
+                                action = Some(Mode::Record)
+                            }
+                            if ui
+                                .add_sized([94., 36.], Button::new("Ensayar"))
+                                .on_hover_text("Probar sin emitir ni guardar vídeo")
+                                .clicked()
+                            {
+                                action = Some(Mode::Rehearse)
+                            }
+                        }
+                    });
+                });
+            });
+        egui::TopBottomPanel::bottom("status")
+            .frame(Frame::none().inner_margin(10.).fill(PANEL))
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(GREEN, if self.nvenc { "NVENC" } else { "x264" });
+                    ui.separator();
+                    if !self.message.is_empty() {
+                        ui.label(&self.message);
+                    } else if !busy && self.black_warning() {
+                        ui.colored_label(
+                            Color32::GOLD,
+                            "La fuente parece negra. Revisa la ventana o cambia la captura.",
+                        );
+                    } else if !busy && !self.desktop && self.mic == 0 {
+                        ui.colored_label(Color32::GOLD, "Sin audio");
+                    } else {
+                        ui.label(if self.source.hwnd == 0 {
+                            "Escritorio completo"
+                        } else {
+                            "Ventana seleccionada"
+                        });
+                    }
+                    ui.separator();
+                    ui.label(self.summary());
+                });
+            });
+        egui::SidePanel::left("controls")
+            .default_width(376.)
+            .min_width(330.)
+            .max_width((ctx.screen_rect().width() * 0.47).max(330.))
+            .frame(Frame::none().inner_margin(14.).fill(PANEL))
+            .show(ctx, |ui| {
+                if busy {
+                    egui::ScrollArea::vertical()
+                        .id_salt("live")
+                        .show(ui, |ui| self.live_ui(ui));
+                    return;
+                }
+                if self.review {
+                    if self.review_ui(ui) {
+                        action = Some(Mode::Live)
+                    }
+                    ui.separator();
+                }
+                ui.horizontal(|ui| {
+                    for (i, name) in ["Estudio", "Destinos", "Chat"].iter().enumerate() {
+                        ui.selectable_value(&mut self.tab, i, RichText::new(*name).strong());
+                    }
+                });
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt(("section", self.tab))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match self.tab {
+                        1 => self.routes.ui(ui),
+                        2 => self.chat.ui(ui),
+                        _ => self.settings_ui(ui),
+                    });
+            });
+        if let Some(mode) = action {
+            self.begin(mode, ctx);
+        }
+        self.panel(ctx);
+    }
+}
+
+#[test]
+fn layout_sizes() {
+    for size in [[830., 590.], [1160., 750.]] {
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let mut app = Studio {
+            cameras: vec!["Sin cámara".into()],
+            mics: vec!["Sin micrófono".into()],
+            ..Default::default()
+        };
+        for tab in [0, 1, 2, 0] {
+            app.tab = tab;
+            app.review = tab == 1;
+            app.vertical = tab == 2;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size.into())),
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| app.workspace(ctx, "En espera"));
+            assert!(!out.shapes.is_empty());
+            for expected in [
+                "Rust Studio",
+                "Ensayar",
+                "Grabar",
+                "Activar vista previa",
+                "Vista previa",
+                "Destinos",
+            ] {
+                let visible = out.shapes.iter().any(|paint| {
+                    let egui::Shape::Text(t) = &paint.shape else {
+                        return false;
+                    };
+                    if t.galley.text() != expected {
+                        return false;
+                    }
+                    let bounds = egui::Rect::from_min_size(t.pos, t.galley.size());
+                    paint.clip_rect.expand(2.).contains_rect(bounds)
+                        && bounds.right() <= size[0]
+                        && bounds.bottom() <= size[1]
+                });
+                assert!(visible, "No se ve {expected} con {size:?} y pestaña {tab}");
+            }
+        }
+    }
+}

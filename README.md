@@ -4,7 +4,7 @@ LiveBypass es una aplicación de escritorio para Windows actualmente en fase de 
 
 ## Funciones
 
-- Transmisión por RTMP o RTMPS simultánea a un máximo de cuatro destinos con una sola codificación.
+- Transmisión por RTMP o RTMPS simultánea a un máximo de cuatro destinos con una codificación por formato de vídeo.
 - Chat de solo lectura con los últimos 150 mensajes de las cuatro plataformas en un panel.
 - Grabación local en MP4 con vídeo H.264 y audio AAC.
 - Salida a 720p o 1080p en horizontal o vertical, con recorte opcional.
@@ -30,40 +30,60 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 
 El script extrae las herramientas, compila con las versiones de Cargo.lock y coloca RustStudio.exe y ffmpeg.exe en la carpeta `Studio`. Mantén ambos archivos juntos. Si ya tienes los ZIP, puedes colocarlos directamente en `vendor` con nombres que empiecen por WinLibs y FFmpeg.
 
+## Panel de control
+
+En **Estudio** se eligen la fuente, la cámara, el audio y la calidad. **Destinos** permite configurar las plataformas y el doble lienzo. **Chat** reúne los mensajes. Los botones de ensayo, grabación y revisión permanecen en la barra superior.
+
+**Revisar directo** muestra los destinos, el formato y la subida estimada. Comprueba que estén completos los datos de emisión y que la ventana seleccionada siga disponible. Avisa cuando el audio está desactivado, hay una cámara de prueba o la imagen de la fuente parece negra durante dos segundos. Es una comprobación local, sin validar las claves con las plataformas. Solo **Confirmar e iniciar directo** comienza el envío.
+
+## Nitidez de la imagen
+
+La vista previa se adapta al espacio del panel y a la escala de Windows. Para inspeccionar la imagen sin una reducción previa, activa **Vista previa a resolución completa** en **Estudio**. Con un lienzo horizontal a 1080p recibirás 1920 × 1080 píxeles en el panel. La interfaz ajusta la imagen al área visible. Esta opción requiere más memoria y procesamiento. Durante la sesión se mantienen las dimensiones establecidas al arrancar.
+
+El MP4 se graba con calidad constante (CRF 18 en x264 o QP 18 en NVENC). Su tamaño depende del contenido. El directo conserva el límite de bitrate de la configuración de salida. Si capturas una ventana pequeña o una cámara de baja resolución, aumentar la salida no recupera el detalle original.
+
 ## Ajustar la cámara y ensayar
 
-Selecciona una webcam o **Cámara de prueba** en el panel derecho. Pulsa **Editar cámara**, arrastra el interior del marco para moverlo o una de las cuatro esquinas para redimensionarlo. **Listo** oculta el marco. El vídeo de la cámara se recorta al centro en formato 16:9. Ajusta la posición antes de iniciar una sesión. Se conserva hasta cerrar el programa.
+Selecciona una webcam o **Cámara de prueba** en la pestaña **Estudio**. Pulsa **Editar cámara**, arrastra el interior del marco para moverlo o una de las cuatro esquinas para redimensionarlo. El marco se alinea con los bordes y el centro. Mantén Mayús al arrastrar para desactivar el ajuste. Usa las flechas para moverlo con precisión o Mayús y las flechas para dar pasos más grandes. **Listo** oculta el marco. El vídeo de la cámara se recorta al centro en formato 16:9. Ajusta la posición antes de iniciar una sesión. Se conserva hasta cerrar el programa.
 
-**Ensayar directo** captura y codifica el vídeo y el audio con los ajustes actuales. La salida se descarta en el equipo. No hace falta una clave, no se guarda un archivo y no se prueba la conexión a la plataforma. Pulsa **Detener** para volver a editar. Para abrir directamente el editor con el patrón de prueba, ejecuta `.\Studio\RustStudio.exe --ensayo`.
+**Ensayar** captura y codifica el vídeo y el audio con los ajustes actuales. La salida se descarta en el equipo. No hace falta una clave, no se guarda un archivo y no se prueba la conexión a la plataforma. Pulsa **Detener** para volver a editar. Para abrir directamente el editor con el patrón de prueba, ejecuta `.\Studio\RustStudio.exe --ensayo`.
 
 ## Multistream
 
 Marca las plataformas de destino y selecciona cada pestaña de **Configurar** para completar sus datos. Las casillas determinan dónde se emite. Las pestañas solo cambian el formulario. Las claves se mantienen en memoria durante la sesión y se borran al cerrar la aplicación.
 
-La imagen, la orientación, el audio y los FPS son iguales para todos los destinos. FFmpeg codifica una vez y distribuye los paquetes mediante tee. El ancho de banda de subida aumenta con cada destino. A 720p y 30 FPS, cuatro destinos necesitan unos 12,5 Mbps de contenido más el tráfico de red. Verifica la recepción por separado en cada plataforma.
+De forma predeterminada todos los destinos comparten imagen y audio. FFmpeg distribuye los paquetes mediante tee e intenta recuperar hasta tres veces los errores de conexión recuperables durante el multistream. El ancho de banda de subida aumenta con cada destino. A 720p y 30 FPS, cuatro destinos necesitan unos 12,5 Mbps de contenido más el tráfico de red. Verifica la recepción por separado en cada plataforma.
+
+## Dos lienzos y una captura
+
+1. En **Fuente**, selecciona el escritorio o una ventana visible de Windows. Al cambiar de fuente se abre la vista previa. Para ventanas se usa Windows Graphics Capture mediante el filtro gfxcapture de FFmpeg. Si no llega imagen, prueba **Captura compatible (GDI)**. Las ventanas protegidas pueden bloquear la captura. Comprueba la vista previa y evita minimizar la fuente. El audio del escritorio incluye todas las aplicaciones.
+2. Para emitir con dos formatos simultáneos activa **Doble lienzo**. Pulsa el botón de cada destino para alternar entre horizontal (16:9) y vertical (9:16). TikTok empieza en vertical. Asigna al menos un destino a cada formato.
+3. Alterna entre **Horizontal** y **Vertical** para colocar la cámara por separado. El recorte central solo afecta al formato vertical.
+4. Pulsa **Ensayar** para comprobar ambos encuadres juntos. **Grabar** guarda únicamente el lienzo seleccionado. El ensayo no envía vídeo a la red.
+5. Comprueba los FPS de codificación y la estimación de subida. El segundo formato necesita otro codificador. Si los FPS bajan, prueba 720p a 30 FPS o un único formato.
 
 ## Chat unificado
 
-Para probar el panel sin cuentas, abre **Chat unificado** y pulsa **Probar mensajes**. El ensayo también muestra mensajes simulados si no hay un conector activo.
+Para probar el panel sin cuentas, abre **Chat** y pulsa **Probar mensajes**. El ensayo también muestra mensajes simulados si no hay un conector activo.
 
 Para leer mensajes reales, usa [Social Stream Ninja](https://socialstream.ninja/docs/local-websocket-server-guide). Este programa externo captura los chats. Rust Studio consume un único flujo WebSocket y muestra plataforma, nombre y texto en orden de llegada.
 
 1. Configura en SSApp las fuentes de chat de tus cuentas y comprueba que llegan mensajes en Social Stream Ninja.
 2. Activa **Enable Dock to use and publish via API server** y **Send chat messages to API server**. Para trabajar en local, activa también **Enable Local Server** y comprueba el puerto.
-3. En Rust Studio abre **Chat unificado**. Selecciona **Local** y el puerto de SSApp (3003 por defecto), o **Servidor de SSN** si elegiste el servicio alojado. Esta segunda opción usa el servidor externo de Social Stream Ninja.
+3. En Rust Studio abre **Chat**. Selecciona **Local** y el puerto de SSApp (3003 por defecto), o **Servidor de SSN** si elegiste el servicio alojado. Esta segunda opción usa el servidor externo de Social Stream Ninja.
 4. Pega únicamente el ID de sesión de Social Stream Ninja y pulsa **Conectar chat**. No uses la clave RTMP. Comprueba el resultado con un mensaje real. El estado del conector indica la conexión WebSocket, sin confirmar el acceso a cada cuenta.
 5. Usa **Desconectar** para cerrar el chat y borrar el historial local. El chat puede permanecer conectado entre emisiones.
 
 ## Primera transmisión
 
-1. Abre Rust Studio y marca las plataformas. YouTube y Twitch tienen un servidor preconfigurado. Para TikTok y Kick, pega la URL de emisión que proporciona tu cuenta.
+1. Abre Rust Studio y marca las plataformas en **Destinos**. YouTube y Twitch tienen un servidor preconfigurado. Para TikTok y Kick, pega la URL de emisión que proporciona tu cuenta.
 2. Elige resolución, orientación y FPS. Puedes empezar con 720p a 30 FPS. Selecciona CPU si tu equipo no admite NVENC.
 3. Activa el audio del escritorio o elige un micrófono. Si ambos están desactivados, la emisión será silenciosa.
-4. Si quieres aparecer en pantalla, selecciona una cámara en el panel derecho. Pulsa **Ver antes de emitir** para comprobar el encuadre.
-5. Usa **Grabar prueba** y después **Detener**. El MP4 se guarda junto al ejecutable. Puedes hacer esta prueba sin clave.
-6. Introduce la clave de cada destino, pulsa **Iniciar directo** y comprueba la recepción en el panel de la plataforma. Pulsa **Detener** para finalizar.
+4. Si quieres aparecer en pantalla, selecciona una cámara en la pestaña **Estudio**. Pulsa **Activar vista previa** para comprobar el encuadre.
+5. Usa **Grabar** y después **Detener**. El MP4 se guarda junto al ejecutable. Puedes hacer esta prueba sin clave.
+6. Introduce la clave de cada destino, pulsa **Revisar directo**, revisa los avisos, elige **Confirmar e iniciar directo** y comprueba la recepción en el panel de la plataforma. Pulsa **Detener** para finalizar.
 
-La captura abarca todo el escritorio. Cierra ventanas privadas y desactiva las notificaciones antes de emitir. La clave se oculta en la interfaz y se pasa a FFmpeg como argumento del proceso. Evita compartir la línea de comandos mientras transmites.
+La captura usa el escritorio completo de forma predeterminada. Cierra ventanas privadas y desactiva las notificaciones antes de emitir. La clave se oculta en la interfaz y se pasa a FFmpeg como argumento del proceso. Evita compartir la línea de comandos mientras transmites.
 
 ## Pruebas
 
@@ -73,6 +93,8 @@ Después de compilar, ejecuta en PowerShell desde la raíz del proyecto:
 $env:Path = "$PWD\vendor\mingw64\bin;$env:Path"
 cargo +stable-x86_64-pc-windows-gnu test --release --locked
 ```
+
+Ejecuta `pwsh -File .\test-window.ps1` para comprobar la captura sobre dos ventanas de color temporales y un ensayo local.
 
 Para incluir las pruebas de captura, grabación y envío a cuatro receptores RTMP locales, añade `-- --include-ignored` al comando de Cargo. Estas pruebas usan el escritorio, una salida de audio WASAPI, NVENC y los puertos locales 19485 a 19488. La cámara y el micrófono se simulan. No se transmite a cuentas externas.
 

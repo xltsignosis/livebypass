@@ -15,20 +15,54 @@ impl PreviewBuffer {
     }
 }
 
-pub fn read(
-    child: &mut Child,
-    portrait: bool,
-    stacked: bool,
-    ctx: Option<egui::Context>,
-) -> Picture {
+// Use the same dimensions for the filter graph, raw frame reader and UI.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Layout {
+    pub width: usize,
+    pub height: usize,
+    pub camera_height: usize,
+    pub extra: usize,
+}
+impl Layout {
+    fn size(self) -> [usize; 2] {
+        [self.width + self.extra, self.height + self.camera_height]
+    }
+    fn cut(self) -> f32 {
+        self.height as f32 / self.size()[1] as f32
+    }
+}
+impl Studio {
+    pub fn layout(&self, monitor: bool, dual: bool) -> Layout {
+        let max_width = if self.hd { 1920 } else { 1280 };
+        let target = if self.full_preview {
+            max_width
+        } else {
+            self.preview_width.clamp(960, max_width)
+        };
+        let (width, height) = if self.vertical && !dual {
+            (target * 9 / 16, target)
+        } else {
+            (target, target * 9 / 16)
+        };
+        let short = |n: usize| ((n * 9 + 16) / 32) * 2;
+        Layout {
+            width,
+            height,
+            camera_height: if monitor && self.camera != 0 {
+                short(width)
+            } else {
+                0
+            },
+            extra: if dual { short(height) } else { 0 },
+        }
+    }
+}
+pub fn read(child: &mut Child, layout: Layout, ctx: Option<egui::Context>) -> Picture {
     let mut stream = child.stdout.take().unwrap();
     let image = Picture::default();
     let dst = image.clone();
     thread::spawn(move || {
-        let mut size = if portrait { [288, 512] } else { [512, 288] };
-        if stacked {
-            size[1] += size[0] * 9 / 16;
-        }
+        let size = layout.size();
         let mut buf = vec![0; size[0] * size[1] * 3];
         while stream.read_exact(&mut buf).is_ok() {
             let frame = egui::ColorImage::from_rgb(size, &buf);
@@ -43,6 +77,8 @@ pub fn read(
     image
 }
 pub struct Monitor {
+    _capture: Option<crate::capture::Capture>,
+    started: Instant,
     pub child: Child,
     pub image: Picture,
 }
@@ -53,17 +89,12 @@ impl Drop for Monitor {
     }
 }
 impl Studio {
-    pub fn video(&self, c: &mut Command, filter: &str, monitor: bool) {
+    pub fn video(&self, c: &mut Command, monitor: bool, dual: bool) {
         let fps = self.fps();
-        let mut graph = format!("[0:v]{filter},fps={fps}");
+        let layout = self.layout(monitor, dual);
+        let size = format!("{}:{}", layout.width, layout.height);
+        let mut graph = format!("[0:v]{},fps={fps}", self.filter(self.vertical));
         if self.camera > 0 {
-            let idx = if monitor {
-                1
-            } else if self.desktop && self.mic != 0 {
-                3
-            } else {
-                2
-            };
             if self.camera == 1 {
                 c.args([
                     "-re",
@@ -84,13 +115,49 @@ impl Studio {
                     &format!("video={}", self.cameras[self.camera]),
                 ]);
             }
-            let (x, y, w, h) = self.placement.pixels(self.vertical, self.hd);
-            let (w, h) = if monitor {
-                if self.vertical {
-                    (288, 162)
-                } else {
-                    (512, 288)
+        }
+        if dual {
+            graph = format!("[0:v]fps={fps},split=2[wide_in][tall_in];");
+            if self.camera > 0 {
+                let idx = if self.desktop && self.mic != 0 { 3 } else { 2 };
+                graph.push_str(&format!(
+                    "[{idx}:v]setpts=PTS-STARTPTS,split=2[wide_camera][tall_camera];"
+                ));
+            }
+            for (vertical, name, output, dimensions, position) in [
+                (false, "wide", "main", size.clone(), self.placement),
+                (
+                    true,
+                    "tall",
+                    "portrait",
+                    format!("{}:{}", layout.extra, layout.height),
+                    self.portrait_placement,
+                ),
+            ] {
+                graph.push_str(&format!("[{name}_in]{}", self.filter(vertical)));
+                if self.camera > 0 {
+                    let (x, y, w, h) = position.pixels(vertical, self.hd);
+                    graph.push_str(&format!("[{name}_base];[{name}_camera]scale={w}:{h}:force_original_aspect_ratio=increase:force_divisible_by=2,crop={w}:{h},setsar=1[{name}_cam];[{name}_base][{name}_cam]overlay={x}:{y}:eof_action=pass"));
                 }
+                graph.push_str(&format!(",split=2[{output}][{name}_small];[{name}_small]scale={dimensions}:flags=bicubic,setsar=1[{name}_preview];"));
+            }
+            graph.push_str("[wide_preview][tall_preview]hstack=inputs=2");
+        } else if self.camera > 0 {
+            let idx = if monitor {
+                1
+            } else if self.desktop && self.mic != 0 {
+                3
+            } else {
+                2
+            };
+            let position = if self.vertical {
+                self.portrait_placement
+            } else {
+                self.placement
+            };
+            let (x, y, w, h) = position.pixels(self.vertical, self.hd);
+            let (w, h) = if monitor {
+                (layout.width as u32, layout.camera_height as u32)
             } else {
                 (w, h)
             };
@@ -100,18 +167,22 @@ impl Studio {
             }
         }
         if !monitor {
-            graph.push_str(",split=2[main][small];[small]null");
+            if !dual {
+                graph.push_str(",split=2[main][small];[small]null");
+            }
             // End the second output on WASAPI EOF too. The clock is entirely outside the picture.
             if self.desktop {
                 graph.push_str(&format!("[view];[1:a]showwaves=s=16x16:r={fps}[clock];[view][clock]overlay=x=W:y=H:shortest=1"));
             }
         }
-        let size = if self.vertical { "288:512" } else { "512:288" };
-        if monitor && self.camera > 0 {
-            graph.push_str(&format!("scale={size}:flags=fast_bilinear[screen];[screen][cam]vstack=inputs=2,fps={fps},format=rgb24[preview]"));
+
+        if dual {
+            graph.push_str(",format=rgb24[preview]");
+        } else if monitor && self.camera > 0 {
+            graph.push_str(&format!("scale={size}:flags=bicubic[screen];[screen][cam]vstack=inputs=2,fps={fps},format=rgb24[preview]"));
         } else {
             graph.push_str(&format!(
-                ",scale={size}:flags=fast_bilinear,format=rgb24[preview]"
+                ",scale={size}:flags=bicubic,format=rgb24[preview]"
             ));
         }
         c.args(["-filter_complex_threads", "2", "-filter_complex", &graph]);
@@ -131,19 +202,9 @@ impl Studio {
     }
     pub fn monitor(&self) -> Result<Monitor, &'static str> {
         let mut c = ff();
-        c.args([
-            "-loglevel",
-            "error",
-            "-threads",
-            "1",
-            "-f",
-            "gdigrab",
-            "-framerate",
-            &self.fps().to_string(),
-            "-i",
-            "desktop",
-        ]);
-        self.video(&mut c, &self.filter(), true);
+        c.args(["-loglevel", "error", "-threads", "1"]);
+        let capture = self.capture_input(&mut c)?;
+        self.video(&mut c, true, false);
         Self::output(&mut c);
         let mut child = c
             .stdin(Stdio::null())
@@ -151,78 +212,85 @@ impl Studio {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|_| "No se pudo abrir la vista previa.")?;
-        let image = read(
-            &mut child,
-            self.vertical,
-            self.camera > 0,
-            self.repaint.clone(),
-        );
-        Ok(Monitor { child, image })
+        if let Some(window) = &capture {
+            let _ = window.client.send(child.id());
+        }
+        let image = read(&mut child, self.layout(true, false), self.repaint.clone());
+        Ok(Monitor {
+            child,
+            image,
+            _capture: capture,
+            started: Instant::now(),
+        })
+    }
+    pub fn camera_controls(&mut self, ui: &mut egui::Ui) {
+        egui::ComboBox::from_id_salt("cam")
+            .width(ui.available_width())
+            .truncate()
+            .selected_text(&self.cameras[self.camera])
+            .show_ui(ui, |ui| {
+                for (i, name) in self.cameras.iter().enumerate() {
+                    if ui.selectable_value(&mut self.camera, i, name).changed() && i > 0 {
+                        self.want_preview = true;
+                    }
+                }
+            });
+        if self.cameras.len() == 2 {
+            ui.weak("Windows no detectó una cámara.");
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Buscar cámaras").clicked() {
+                self.cameras = devices("video");
+                self.camera = 0;
+            }
+            if ui
+                .add_enabled(
+                    self.camera > 0,
+                    egui::Button::new(if self.editing {
+                        "Listo"
+                    } else {
+                        "Editar cámara"
+                    }),
+                )
+                .clicked()
+            {
+                self.editing = !self.editing;
+                self.want_preview = true;
+            }
+            if self.editing && ui.button("Restablecer").clicked() {
+                if self.vertical {
+                    self.portrait_placement = Default::default();
+                } else {
+                    self.placement = Default::default();
+                }
+            }
+        });
     }
     pub fn panel(&mut self, ctx: &egui::Context) {
-        egui::SidePanel::right("preview")
-            .default_width(450.)
-            .min_width(300.)
-            .max_width((ctx.screen_rect().width() - 480.).max(300.))
-            .frame(
-                egui::Frame::none()
-                    .inner_margin(18.)
-                    .fill(Color32::from_rgb(24, 30, 43)),
-            )
-            .show(ctx, |ui| {
-                ui.heading("Vista previa");
-                ui.add_space(10.);
-                let busy = self.session.is_some();
-                ui.add_enabled_ui(!busy, |ui| {
-                    ui.label("Cámara sobre el vídeo");
-                    egui::ComboBox::from_id_salt("cam")
-                        .width(ui.available_width())
-                        .selected_text(&self.cameras[self.camera])
-                        .show_ui(ui, |ui| {
-                            for (i, name) in self.cameras.iter().enumerate() {
-                                ui.selectable_value(&mut self.camera, i, name);
-                            }
-                        });
-                    if self.cameras.len() == 2 {
-                        ui.weak("Windows no detectó una cámara.");
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("Buscar cámaras").clicked() {
-                            self.cameras = devices("video");
-                            self.camera = 0;
-                        }
-                        if ui
-                            .add_enabled(
-                                self.camera > 0,
-                                egui::Button::new(if self.editing {
-                                    "Listo"
-                                } else {
-                                    "Editar cámara"
-                                }),
-                            )
-                            .clicked()
-                        {
-                            self.editing = !self.editing;
-                            self.want_preview = true;
-                        }
-                        if self.editing && ui.button("Restablecer").clicked() {
-                            self.placement = Default::default();
-                        }
-                    });
-                    if self.editing {
-                        ui.colored_label(
-                            GREEN,
-                            "Arrastra el marco para moverlo o una esquina para cambiar el tamaño.",
-                        );
-                    }
-                });
-                ui.add_space(12.);
+        egui::CentralPanel::default().frame(egui::Frame::none().inner_margin(18.).fill(Color32::from_rgb(14,17,24))).show(ctx,|ui|{
+        let busy=self.session.is_some();
+        ui.horizontal_wrapped(|ui|{
+        ui.heading("Vista previa");
+        if !busy{
+            ui.separator();
+            ui.selectable_value(&mut self.vertical,false,"16:9  Horizontal");
+            ui.selectable_value(&mut self.vertical,true,"9:16  Vertical");
+        }});
+        if self.editing && !busy && self.camera>0{ui.colored_label(GREEN,"Arrastra para mover · Esquinas para ajustar · Flechas para afinar · Mayús para mover libremente");}
+                if !busy{
+                    let w=ui.available_width();
+                    let h=(ui.available_height()-110.).max(150.);
+                    let long=if self.vertical{h.min(w*16./9.)}else{w.min(h*16./9.)};
+                    let target=((long*ctx.pixels_per_point()/32.).ceil() as usize*32).clamp(960,1920);
+                    if !ctx.input(|i|i.pointer.any_down())||self.preview_width==0{self.preview_width=target;}
+                }
                 let settings = (
                     self.vertical,
                     self.hd,
                     self.crop,
                     self.camera,
                     self.fps_index,
+                    self.source.hwnd,self.layout(true,false).width,
                 );
                 if self.monitor.is_some() && self.settings != settings {
                     self.monitor = None;
@@ -230,17 +298,7 @@ impl Studio {
                     self.want_preview = true;
                 }
                 self.settings = settings;
-                if !busy
-                    && ui
-                        .button(if self.want_preview {
-                            "Cerrar vista previa"
-                        } else {
-                            "Ver antes de emitir"
-                        })
-                        .clicked()
-                {
-                    self.want_preview = !self.want_preview;
-                }
+                if !busy && self.want_preview && ui.button("Cerrar vista previa").clicked(){self.want_preview=false;}
                 if self.camera == 0 || !self.want_preview || busy {
                     self.editing = false;
                 }
@@ -248,24 +306,25 @@ impl Studio {
                     self.monitor = None;
                 } else if self.monitor.is_none() {
                     match self.monitor() {
-                        Ok(m) => self.monitor = Some(m),
+                        Ok(m) => {self.monitor = Some(m);self.preview_error.clear();},
                         Err(e) => {
                             self.want_preview = false;
-                            self.message = e.into();
+                            self.preview_error = e.into();
                         }
                     }
                 }
                 if self
                     .monitor
                     .as_mut()
-                    .is_some_and(|m| matches!(m.child.try_wait(), Ok(Some(_))))
+                    .is_some_and(|m| matches!(m.child.try_wait(), Ok(Some(_))) || (self.texture.is_none() && m.started.elapsed()>Duration::from_secs(9) && m.image.lock().unwrap().is_none()))
                 {
                     self.monitor = None;
                     self.want_preview = false;
-                    self.message =
-                        "Revisa los permisos de cámara o cierra otras aplicaciones que la usen."
-                            .into();
+                    self.preview_error = if self.source.hwnd!=0{"No llegó imagen. Restaura la ventana o cambia el modo de captura. Si usas cámara, revisa sus permisos."}else{"No llegó imagen. Revisa la captura y la cámara."}.into();
                 }
+                if !busy && !self.preview_error.is_empty(){ui.colored_label(Color32::GOLD,&self.preview_error);}
+                let dual=self.session.as_ref().is_some_and(|s|s.dual);
+                let layout=self.layout(!busy,dual);
                 let picture = self
                     .session
                     .as_ref()
@@ -275,6 +334,9 @@ impl Studio {
                     // Also detect a failed capture when no frames arrive.
                     ctx.request_repaint_after(Duration::from_millis(500));
                     if let Some(img) = pic.lock().unwrap().take() {
+                        if !busy {
+                    if is_black(&img,layout){self.dark_since.get_or_insert_with(Instant::now);}else{self.dark_since=None;}
+                }
                         if let Some(t) = &mut self.texture {
                             t.set(img, Default::default());
                         } else {
@@ -283,29 +345,26 @@ impl Studio {
                         }
                     }
                 } else {
-                    self.texture = None;
+                    self.texture = None;self.dark_since=None;
                 }
                 ui.add_space(8.);
-                let ratio = if self.vertical { 9. / 16. } else { 16. / 9. };
+
+                if dual {
+                    ui.colored_label(GREEN, "Horizontal 16:9     |     Vertical 9:16");
+                }
+                let ratio=(layout.width+layout.extra) as f32/layout.height as f32;
                 let width = ui
                     .available_width()
                     .min((ui.available_height() - 70.).max(150.) * ratio);
                 let preparing = picture.is_some();
+                ui.add_space(((ui.available_height()-width/ratio-55.)*0.5).max(0.));
                 ui.vertical_centered(|ui| {
                     let (rect, _) = ui
                         .allocate_exact_size(Vec2::new(width, width / ratio), egui::Sense::hover());
                     ui.painter().rect_filled(rect, 6., Color32::BLACK);
                     if let Some(t) = &self.texture {
                         let stacked = !busy && self.camera > 0;
-                        let cut = if stacked {
-                            if self.vertical {
-                                512. / 674.
-                            } else {
-                                0.5
-                            }
-                        } else {
-                            1.
-                        };
+                        let cut=layout.cut();
                         ui.painter().image(
                             t.id(),
                             rect,
@@ -313,7 +372,12 @@ impl Studio {
                             Color32::WHITE,
                         );
                         if stacked {
-                            self.placement.paint(
+                            (if self.vertical {
+                                &mut self.portrait_placement
+                            } else {
+                                &mut self.placement
+                            })
+                            .paint(
                                 ui,
                                 rect,
                                 t.id(),
@@ -322,24 +386,76 @@ impl Studio {
                             );
                         }
                     } else {
-                        ui.painter().text(
-                            rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            if preparing {
-                                "Preparando vídeo…"
-                            } else {
-                                "Vista previa apagada"
-                            },
-                            egui::FontId::proportional(15.),
-                            Color32::GRAY,
-                        );
+                        let p=ui.painter_at(rect);
+                        p.rect_filled(rect,6.,Color32::from_rgb(20,25,34));
+                        let grid=Color32::from_rgb(38,45,56);
+                        for x in (0..rect.width() as usize).step_by(20){
+                            for y in (0..rect.height() as usize).step_by(20){
+                                p.circle_filled(rect.min+egui::vec2(x as f32+10.,y as f32+10.),1.,grid);
+                            }
+                        }
+                        p.rect_stroke(rect.shrink(1.),6.,(1.,Color32::from_rgb(48,57,71)));
+                        if preparing{
+                            p.text(rect.center(),egui::Align2::CENTER_CENTER,"Preparando vídeo…",egui::FontId::proportional(15.),Color32::LIGHT_GRAY);
+                        }else{
+                            let button=egui::Rect::from_center_size(rect.center(),egui::vec2(182_f32.min(rect.width()-8.),40.));
+                            let response=ui.interact(button,ui.id().with("play"),egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                            p.rect_filled(button,8.,if response.hovered(){Color32::from_rgb(42,83,79)}else{Color32::from_rgb(31,54,57)});
+                            p.rect_stroke(button,8.,(1.,Color32::from_rgb(59,126,111)));
+                            let origin=button.left_center()+egui::vec2(21.,0.);
+                            p.add(egui::Shape::convex_polygon(vec![origin+egui::vec2(-4.,-6.),origin+egui::vec2(6.,0.),origin+egui::vec2(-4.,6.)],GREEN,egui::Stroke::NONE));
+                            p.text(button.center()+egui::vec2(9.,0.),egui::Align2::CENTER_CENTER,"Activar vista previa",egui::FontId::proportional(14.),GREEN);
+                            if response.clicked(){self.want_preview=true;ctx.request_repaint();}
+                        }
                     }
+                    ui.add_space(8.);
                     ui.label(format!(
-                        "Salida {}p · Vista previa y vídeo a {} FPS",
+                        "Salida {}p    /    {} FPS    /    Vista {} × {}",
                         if self.hd { 1080 } else { 720 },
-                        self.fps()
+                        self.fps(),layout.width+layout.extra,layout.height
                     ));
                 });
             });
     }
+}
+
+fn is_black(image: &egui::ColorImage, layout: Layout) -> bool {
+    // Ignore the extra camera texture stacked below the source in editor mode.
+    image
+        .pixels
+        .iter()
+        .take(layout.width * layout.height)
+        .step_by(131)
+        .all(|p| p.r() < 10 && p.g() < 10 && p.b() < 10)
+}
+#[test]
+fn black_screen_check() {
+    let layout = Studio {
+        camera: 1,
+        ..Default::default()
+    }
+    .layout(true, false);
+    let mut image = egui::ColorImage::new(layout.size(), Color32::BLACK);
+    image.pixels[layout.width * layout.height..].fill(Color32::WHITE);
+    assert!(is_black(&image, layout));
+    image.pixels[..layout.width * layout.height].fill(GREEN);
+    assert!(!is_black(&image, layout));
+}
+
+#[test]
+fn preview_dimensions() {
+    let mut app = Studio {
+        hd: true,
+        full_preview: true,
+        ..Default::default()
+    };
+    assert_eq!(app.layout(true, false).size(), [1920, 1080]);
+    app.vertical = true;
+    assert_eq!(app.layout(false, false).size(), [1080, 1920]);
+    app.camera = 1;
+    assert_eq!(app.layout(true, false).size(), [1080, 2528]);
+    app.full_preview = false;
+    app.preview_width = 1152;
+    assert_eq!(app.layout(true, false).size(), [648, 1516]);
+    assert_eq!(app.layout(false, true).size(), [1516, 648]);
 }
