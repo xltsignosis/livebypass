@@ -36,6 +36,16 @@ En **Estudio** se eligen la fuente, la cámara, el audio y la calidad. **Destino
 
 **Revisar directo** muestra los destinos, el formato y la subida estimada. Comprueba que estén completos los datos de emisión y que la ventana seleccionada siga disponible. Avisa cuando el audio está desactivado, hay una cámara de prueba o la imagen de la fuente parece negra durante dos segundos. Es una comprobación local, sin validar las claves con las plataformas. Solo **Confirmar e iniciar directo** comienza el envío.
 
+## Escenas y transiciones
+
+1. Abre **Escenas** antes de ensayar, grabar o emitir. **+ Escena** crea un cartel de pausa. **Duplicar** copia la configuración actual. Puedes preparar hasta nueve escenas.
+2. Cambia el nombre y elige **Captura** o **Cartel**. Para el cartel, escribe un texto breve, selecciona un color y pulsa **Actualizar vista**. En **Estudio** elige una fuente y ajusta la cámara para cada orientación. La selección del micrófono y del audio del sistema es común a todas las escenas.
+3. Pulsa **Guardar escenas en este equipo** para conservar la colección en `%LOCALAPPDATA%\LiveBypass\escenas.json`. Se cargará al iniciar. Las ventanas requieren volver a seleccionarlas. El archivo no incluye las claves de emisión.
+4. Con dos o más escenas, pulsa **Ensayar** y cambia de escena con los botones del panel o con **Ctrl + 1** a **Ctrl + 9** mientras Rust Studio tenga el foco y no estés escribiendo. Lo mismo funciona durante una grabación o un directo. Puedes elegir **Corte**, **Fundido** o **Paso a negro** y ajustar la duración de los fundidos entre 150 y 1500 ms.
+5. La escena de pausa mantiene el audio. El mezclador prepara la nueva imagen sin reiniciar la salida. Si ambas escenas usan la misma cámara física, puede mantenerse el último fotograma mientras se vuelve a abrir la cámara. Si la fuente falla, la salida pasa a negro y puedes elegir otra escena.
+
+Para abrir el panel con una escena de pausa adicional cuando solo hay una escena, ejecuta `.\Studio\RustStudio.exe --escenas`.
+
 ## Nitidez de la imagen
 
 La vista previa se adapta al espacio del panel y a la escala de Windows. Para inspeccionar la imagen sin una reducción previa, activa **Vista previa a resolución completa** en **Estudio**. Con un lienzo horizontal a 1080p recibirás 1920 × 1080 píxeles en el panel. La interfaz ajusta la imagen al área visible. Esta opción requiere más memoria y procesamiento. Durante la sesión se mantienen las dimensiones establecidas al arrancar.

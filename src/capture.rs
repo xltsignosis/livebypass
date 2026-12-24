@@ -42,6 +42,17 @@ impl Drop for Capture {
 }
 impl Studio {
     pub fn capture_input(&self, cmd: &mut Command) -> Result<Option<Capture>, &'static str> {
+        if self.deck.current().card {
+            let [r, g, b] = self.deck.current().color;
+            cmd.args([
+                "-re",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=c=0x{r:02x}{g:02x}{b:02x}:s=320x180:r={}", self.fps()),
+            ]);
+            return Ok(None);
+        }
         let input = self.source.input()?;
         let fps = self.fps();
         if self.source.hwnd == 0 || self.legacy {
@@ -56,20 +67,7 @@ impl Studio {
             return Ok(None);
         }
         let (width, height) = self.source.dimensions()?;
-        let name = format!(
-            r"\\.\pipe\livebypass-{}-{}",
-            std::process::id(),
-            SERIAL.fetch_add(1, Ordering::Relaxed)
-        );
-        let wide: Vec<_> = name.encode_utf16().chain([0]).collect();
-        let null = std::ptr::null_mut();
-        // Outbound, first instance only, reject remote clients, poll until FFmpeg connects.
-        let handle =
-            unsafe { CreateNamedPipeW(wide.as_ptr(), 0x80002, 0x9, 1, 262144, 0, 0, null) };
-        if handle as isize == -1 {
-            return Err("No se pudo preparar la captura de ventana.");
-        }
-        let mut pipe = unsafe { File::from_raw_handle(handle) };
+        let (mut pipe, client, expected) = pipe_input(cmd, width, height, fps)?;
         let mut child=ff().args(["-loglevel","error","-f","lavfi","-i",
  &format!("gfxcapture=hwnd={}:max_framerate={fps}:resize_mode=scale_aspect,hwdownload,format=bgra",self.source.hwnd),
  "-vf",&format!("scale={width}:{height}:flags=bicubic,format=yuv420p"),
@@ -99,45 +97,14 @@ impl Studio {
             }
             active.store(false, Ordering::Release);
         });
-        cmd.args([
-            "-f",
-            "rawvideo",
-            "-pixel_format",
-            "yuv420p",
-            "-video_size",
-            &format!("{width}x{height}"),
-            "-framerate",
-            &fps.to_string(),
-            "-i",
-            &name,
-        ]);
         let active = running.clone();
         let source = self.source.clone();
-        let (client, expected) = std::sync::mpsc::channel();
+
         thread::spawn(move || {
-            use std::os::windows::io::AsRawHandle;
-            let h = pipe.as_raw_handle();
+            if !connect(&pipe, expected, &active) {
+                return;
+            }
             let start = Instant::now();
-            loop {
-                if unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) } != 0
-                    || std::io::Error::last_os_error().raw_os_error() == Some(535)
-                {
-                    break;
-                }
-                if start.elapsed() > Duration::from_secs(10) || !active.load(Ordering::Acquire) {
-                    return;
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            let mut pid = 0;
-            if unsafe { GetNamedPipeClientProcessId(h, &mut pid) } == 0
-                || expected.recv_timeout(Duration::from_secs(5)) != Ok(pid)
-            {
-                return;
-            }
-            if unsafe { SetNamedPipeHandleState(h, &0, std::ptr::null(), std::ptr::null()) } == 0 {
-                return;
-            }
             let period = Duration::from_secs_f64(1. / fps as f64);
             let mut tick = Instant::now();
             let mut frame = None;
@@ -170,4 +137,69 @@ impl Studio {
             client,
         }))
     }
+}
+
+use std::sync::mpsc::{Receiver, Sender};
+pub fn pipe_input(
+    cmd: &mut Command,
+    width: usize,
+    height: usize,
+    fps: u64,
+) -> Result<(File, Sender<u32>, Receiver<u32>), &'static str> {
+    let name = format!(
+        r"\\.\pipe\livebypass-{}-{}",
+        std::process::id(),
+        SERIAL.fetch_add(1, Ordering::Relaxed)
+    );
+    let wide: Vec<_> = name.encode_utf16().chain([0]).collect();
+    let null = std::ptr::null_mut();
+    // Outbound, first instance only, reject remote clients, poll until FFmpeg connects.
+    let handle = unsafe { CreateNamedPipeW(wide.as_ptr(), 0x80002, 0x9, 1, 262144, 0, 0, null) };
+    if handle as isize == -1 {
+        return Err("No se pudo preparar la captura de ventana.");
+    }
+    let pipe = unsafe { File::from_raw_handle(handle) };
+
+    cmd.args([
+        "-f",
+        "rawvideo",
+        "-pixel_format",
+        "yuv420p",
+        "-video_size",
+        &format!("{width}x{height}"),
+        "-framerate",
+        &fps.to_string(),
+        "-i",
+        &name,
+    ]);
+
+    let (client, expected) = std::sync::mpsc::channel();
+    Ok((pipe, client, expected))
+}
+pub fn connect(pipe: &File, expected: Receiver<u32>, active: &AtomicBool) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    let h = pipe.as_raw_handle();
+    let start = Instant::now();
+    loop {
+        if unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) } != 0
+            || std::io::Error::last_os_error().raw_os_error() == Some(535)
+        {
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(10) || !active.load(Ordering::Acquire) {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let mut pid = 0;
+    if unsafe { GetNamedPipeClientProcessId(h, &mut pid) } == 0
+        || expected.recv_timeout(Duration::from_secs(5)) != Ok(pid)
+    {
+        return false;
+    }
+    if unsafe { SetNamedPipeHandleState(h, &0, std::ptr::null(), std::ptr::null()) } == 0 {
+        return false;
+    }
+
+    true
 }

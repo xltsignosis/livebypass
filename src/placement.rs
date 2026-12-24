@@ -3,7 +3,7 @@ use egui::{CursorIcon, Rect, Sense};
 
 // Position is a fraction of the remaining space, so a change in aspect ratio
 // preserves alignment to the edges. Width is relative to the whole canvas.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct Placement {
     pub x: f32,
     pub y: f32,

@@ -15,6 +15,13 @@ pub struct Source {
     title: String,
 }
 impl Source {
+    pub fn missing() -> Self {
+        Self {
+            hwnd: -1,
+            pid: 0,
+            title: "Selecciona de nuevo la ventana".into(),
+        }
+    }
     pub fn name(&self) -> &str {
         if self.hwnd == 0 {
             "Escritorio completo"
@@ -51,6 +58,9 @@ impl Source {
         list
     }
     pub fn input(&self) -> Result<String, &'static str> {
+        if self.hwnd == -1 {
+            return Err("Selecciona de nuevo la ventana en Estudio.");
+        }
         if self.hwnd == 0 {
             return Ok("desktop".into());
         }

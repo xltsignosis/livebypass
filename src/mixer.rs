@@ -1,0 +1,401 @@
+use super::*;
+use scenes::{Effect, Scene};
+use std::{
+    io::Read,
+    sync::{atomic::AtomicBool, mpsc, Mutex},
+};
+type Request = (Scene, Effect, u64);
+pub struct Mixer {
+    pub client: mpsc::Sender<u32>,
+    tx: mpsc::SyncSender<Request>,
+    active: Arc<AtomicBool>,
+    state: Arc<AtomicU64>,
+}
+impl Drop for Mixer {
+    fn drop(&mut self) {
+        self.active.store(false, Ordering::Release);
+    }
+}
+#[derive(Clone)]
+struct Config {
+    hd: bool,
+    vertical: bool,
+    dual: bool,
+    fps_index: usize,
+    cameras: Vec<String>,
+    size: usize,
+}
+struct Renderer {
+    child: Child,
+    _capture: Option<capture::Capture>,
+    latest: Arc<Mutex<Option<Vec<u8>>>>,
+    spare: Arc<Mutex<Option<Vec<u8>>>>,
+}
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+impl Config {
+    fn open(&self, scene: Scene) -> Result<Renderer, &'static str> {
+        let mut app = Studio {
+            hd: self.hd,
+            vertical: self.vertical,
+            fps_index: self.fps_index,
+            cameras: self.cameras.clone(),
+            ..Default::default()
+        };
+        app.deck.list[0] = scene;
+        app.apply_scene(0);
+        let mut c = ff();
+        c.args([
+            "-loglevel",
+            "error",
+            "-threads",
+            "1",
+            "-thread_queue_size",
+            "2",
+        ]);
+        let capture = app.capture_input(&mut c)?;
+        app.video(&mut c, false, self.dual, true);
+        let mut child = c
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(if cfg!(test) {
+                Stdio::inherit()
+            } else {
+                Stdio::null()
+            })
+            .spawn()
+            .map_err(|_| "No se pudo abrir la escena.")?;
+        if let Some(window) = &capture {
+            let _ = window.client.send(child.id());
+        }
+        let mut out = child.stdout.take().unwrap();
+        let latest = Arc::new(Mutex::new(None));
+        let spare = Arc::new(Mutex::new(None));
+        let slot = latest.clone();
+        let pool = spare.clone();
+        let size = self.size;
+        thread::spawn(move || {
+            let mut next = vec![0; size];
+            while out.read_exact(&mut next).is_ok() {
+                next = slot
+                    .lock()
+                    .unwrap()
+                    .replace(next)
+                    .or_else(|| pool.lock().unwrap().take())
+                    .unwrap_or_else(|| vec![0; size]);
+            }
+        });
+        Ok(Renderer {
+            child,
+            _capture: capture,
+            latest,
+            spare,
+        })
+    }
+}
+fn mix(out: &mut [u8], from: &[u8], to: &[u8], weight: u16) {
+    let a = 256 - weight;
+    for ((d, &x), &y) in out.iter_mut().zip(from).zip(to) {
+        *d = ((x as u16 * a + y as u16 * weight) >> 8) as u8;
+    }
+}
+fn transition(out: &mut [u8], from: &[u8], to: &[u8], black: &[u8], effect: Effect, t: u16) {
+    match effect {
+        Effect::Cut => out.copy_from_slice(to),
+        Effect::Fade => mix(out, from, to, t),
+        Effect::Black if t < 128 => mix(out, from, black, t * 2),
+        Effect::Black => mix(out, black, to, (t - 128) * 2),
+    }
+}
+impl Mixer {
+    pub fn status(&self) -> Option<&'static str> {
+        match self.state.load(Ordering::Acquire) {
+            1 => Some("Preparando escena…"),
+            2 => Some("Transición en curso"),
+            3 => Some("Fuente perdida · Salida en negro. Elige otra escena."),
+            _ => None,
+        }
+    }
+    pub fn request(&self, scene: Scene, fx: Effect, ms: u64) -> bool {
+        if self
+            .state
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |s| {
+                if s == 0 || s == 3 {
+                    Some(1)
+                } else {
+                    None
+                }
+            })
+            .is_err()
+        {
+            return false;
+        }
+        self.tx.try_send((scene, fx, ms)).is_ok()
+    }
+    pub fn start(app: &Studio, c: &mut Command, dual: bool) -> Result<Self, &'static str> {
+        let (w, h) = if app.hd { (1920, 1080) } else { (1280, 720) };
+        let (w, h) = if dual {
+            (w * 2, h)
+        } else if app.vertical {
+            (h, w)
+        } else {
+            (w, h)
+        };
+        let size = w * h * 3 / 2;
+        let cfg = Config {
+            size,
+            hd: app.hd,
+            vertical: app.vertical,
+            dual,
+            fps_index: app.fps_index,
+            cameras: app.cameras.clone(),
+        };
+        let initial = app.snapshot();
+        let mut camera = initial.camera.clone();
+        let mut renderer = Some(cfg.open(initial)?);
+        let fps = app.fps();
+        let (mut pipe, client, expected) = capture::pipe_input(c, w, h, fps)?;
+        let (tx, rx) = mpsc::sync_channel::<Request>(1);
+        let active = Arc::new(AtomicBool::new(true));
+        let running = active.clone();
+        let state = Arc::new(AtomicU64::new(1));
+        let status = state.clone();
+        thread::spawn(move || {
+            if !capture::connect(&pipe, expected, &running) {
+                return;
+            }
+            let period = Duration::from_secs_f64(1. / fps as f64);
+            let mut tick = Instant::now();
+            let mut black = vec![128; size];
+            black[..w * h].fill(16);
+            let mut current = black.clone();
+            let mut previous = Vec::new();
+            let mut blended = Vec::new();
+            let mut effect = Effect::Cut;
+            let mut length = 1;
+            let mut step = 0;
+            let mut waiting = true;
+            let mut opened = Instant::now();
+            let mut outgoing: Option<Renderer> = None;
+            let mut opening: Option<thread::JoinHandle<Option<Renderer>>> = None;
+            while running.load(Ordering::Acquire) {
+                if let Ok((scene, fx, ms)) = rx.try_recv() {
+                    // Only overlap two captures during a transition. A physical camera may be exclusive.
+                    let exclusive = !camera.is_empty()
+                        && camera == scene.camera
+                        && cfg.cameras.get(1) != Some(&camera);
+                    camera = scene.camera.clone();
+                    let release = if exclusive {
+                        renderer.take()
+                    } else {
+                        outgoing = renderer.take();
+                        None
+                    };
+                    let config = cfg.clone();
+                    opening = Some(thread::spawn(move || {
+                        drop(release);
+                        config.open(scene).ok()
+                    }));
+                    opened = Instant::now();
+                    waiting = true;
+                    effect = fx;
+                    length = (ms * fps / 1000).max(1);
+                    step = 0;
+                }
+                if opening.as_ref().is_some_and(|t| t.is_finished()) {
+                    renderer = opening.take().unwrap().join().ok().flatten();
+                }
+                if let Some(r) = &outgoing {
+                    if let Some(mut old) = r.latest.lock().unwrap().take() {
+                        if waiting {
+                            std::mem::swap(&mut current, &mut old);
+                        } else if step > 0 {
+                            std::mem::swap(&mut previous, &mut old);
+                        }
+                        *r.spare.lock().unwrap() = Some(old);
+                    }
+                }
+                let failed = opening.is_none()
+                    && renderer
+                        .as_mut()
+                        .is_none_or(|r| matches!(r.child.try_wait(), Ok(Some(_))))
+                    || (waiting && opened.elapsed() > Duration::from_secs(6));
+                if failed {
+                    if status.load(Ordering::Acquire) != 3 {
+                        current.copy_from_slice(&black);
+                        renderer = None;
+                        outgoing = None;
+                        opening = None;
+                        waiting = false;
+                        step = 0;
+                        status.store(3, Ordering::Release);
+                    }
+                } else if let Some(r) = &renderer {
+                    let frame = r.latest.lock().unwrap().take();
+                    if let Some(mut next) = frame {
+                        if waiting {
+                            if effect != Effect::Cut {
+                                previous.clone_from(&current);
+                                blended.resize(size, 0);
+                                step = 1;
+                                status.store(2, Ordering::Release);
+                            } else {
+                                outgoing = None;
+                                status.store(0, Ordering::Release);
+                            }
+                            waiting = false;
+                        }
+                        std::mem::swap(&mut next, &mut current);
+                        *r.spare.lock().unwrap() = Some(next);
+                    }
+                }
+                let frame = if step > 0 {
+                    transition(
+                        &mut blended,
+                        &previous,
+                        &current,
+                        &black,
+                        effect,
+                        (step * 256 / length) as u16,
+                    );
+                    if step >= length {
+                        step = 0;
+                        outgoing = None;
+                        status.store(0, Ordering::Release);
+                    } else {
+                        step += 1;
+                    }
+                    &blended
+                } else {
+                    &current
+                };
+                if pipe.write_all(frame).is_err() {
+                    break;
+                }
+                tick += period;
+                if tick.elapsed() > period * 3 {
+                    tick = Instant::now();
+                }
+                thread::sleep(tick.saturating_duration_since(Instant::now()));
+            }
+        });
+        Ok(Self {
+            client,
+            tx,
+            active,
+            state,
+        })
+    }
+}
+impl Studio {
+    pub fn program(&self, c: &mut Command, dual: bool) {
+        let l = self.layout(false, dual);
+        let (w, h) = (l.width, l.height);
+        let mut graph = if dual {
+            format!("[0:v]split=2[a][b];[a]crop=iw/2:ih:0:0,split=2[main][ws];[b]crop=iw/2:ih:iw/2:0,transpose=cclock,split=2[portrait][ts];[ws]scale={w}:{h},setsar=1[wp];[ts]scale={}:{h},setsar=1[tp];[wp][tp]hstack=inputs=2",l.extra)
+        } else {
+            format!("[0:v]split=2[main][s];[s]scale={w}:{h}:flags=bicubic")
+        };
+        if self.desktop {
+            graph.push_str(&format!(
+                "[view];[1:a]showwaves=s=16x16:r={}[clock];[view][clock]overlay=x=W:y=H:shortest=1",
+                self.fps()
+            ));
+        }
+        graph.push_str(",format=rgb24[preview]");
+        c.args(["-filter_complex_threads", "2", "-filter_complex", &graph]);
+    }
+}
+#[test]
+fn transitions() {
+    let mut o = [0];
+    let a = [20];
+    let b = [220];
+    let k = [16];
+    for (fx, t, expected) in [
+        (Effect::Cut, 0, 220),
+        (Effect::Fade, 128, 120),
+        (Effect::Black, 128, 16),
+        (Effect::Fade, 256, 220),
+        (Effect::Black, 256, 220),
+    ] {
+        transition(&mut o, &a, &b, &k, fx, t);
+        assert_eq!(o[0], expected);
+    }
+}
+
+#[test]
+#[ignore = "Local synthetic scenes and recording"]
+fn recording_switch() {
+    let mut app = Studio::default();
+    app.deck.list = vec![
+        Scene {
+            card: true,
+            color: [200, 20, 10],
+            text: "Bienvenidos".into(),
+            ..Default::default()
+        },
+        Scene {
+            card: true,
+            color: [10, 20, 210],
+            text: "Pausa".into(),
+            ..Default::default()
+        },
+    ];
+    app.deck.ms = 850;
+    app.session = Some(app.start(Mode::Record).unwrap());
+    let file = std::env::current_exe()
+        .unwrap()
+        .with_file_name(app.session.as_ref().unwrap().file.as_ref().unwrap());
+    let mut samples = Vec::new();
+    for n in 0..3 {
+        if n > 0 {
+            if n == 2 {
+                app.deck.effect = Effect::Black;
+            }
+            app.switch_scene(2 - n);
+        }
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(3) {
+            let s = app.session.as_mut().unwrap();
+            assert!(s.child.try_wait().unwrap().is_none());
+            if let Some(img) = s.image.lock().unwrap().take() {
+                samples.push((n, img[(40, 40)]));
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+    }
+    app.session.take();
+    let probe = ff()
+        .arg("-i")
+        .arg(&file)
+        .args(["-map", "0:v", "-map", "0:a", "-f", "null", "-"])
+        .output()
+        .unwrap();
+    assert!(
+        probe.status.success(),
+        "{}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
+    std::fs::remove_file(file).unwrap();
+    let checks = [
+        samples.iter().any(|(n, p)| *n == 0 && p.r() > 160),
+        samples
+            .iter()
+            .any(|(n, p)| *n == 1 && p.r() > 60 && p.b() > 60),
+        samples.iter().any(|(n, p)| *n == 1 && p.b() > 160),
+        samples
+            .iter()
+            .any(|(n, p)| *n == 2 && p.b() < 35 && p.r() < 35),
+        samples.last().is_some_and(|(_, p)| p.r() > 160),
+    ];
+    assert!(
+        checks.iter().all(|ok| *ok),
+        "{checks:?}, {} samples",
+        samples.len()
+    );
+}

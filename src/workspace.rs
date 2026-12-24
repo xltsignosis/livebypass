@@ -27,11 +27,17 @@ fn section(ui: &mut egui::Ui, title: &str) {
 impl Studio {
     fn settings_ui(&mut self, ui: &mut egui::Ui) {
         section(ui, "CAPTURA");
-        let selected = self.source.ui(ui);
+        let selected = if self.deck.current().card {
+            ui.label("Cartel · Edita el texto en Escenas");
+            false
+        } else {
+            self.source.ui(ui)
+        };
         if selected {
             self.legacy = false;
         }
-        let changed = self.source.hwnd != 0
+        let changed = !self.deck.current().card
+            && self.source.hwnd != 0
             && ui
                 .checkbox(&mut self.legacy, "Captura compatible (GDI)")
                 .on_hover_text("Usa este modo si Windows no entrega imagen.")
@@ -120,11 +126,13 @@ impl Studio {
         } else {
             "Salida horizontal 16:9"
         });
-        let error = self
-            .routes
-            .url()
-            .err()
-            .or_else(|| self.source.input().err());
+        let error = self.routes.url().err().or_else(|| {
+            if self.deck.current().card {
+                None
+            } else {
+                self.source.input().err()
+            }
+        });
         if let Some(e) = error {
             ui.colored_label(Color32::LIGHT_RED, e);
         }
@@ -134,7 +142,7 @@ impl Studio {
         if self.camera == 1 {
             ui.colored_label(Color32::GOLD, "La cámara de prueba será visible.");
         }
-        if self.source.hwnd == 0 {
+        if !self.deck.current().card && self.source.hwnd == 0 {
             ui.colored_label(Color32::GOLD, "Se compartirá todo el escritorio.");
         }
         if self.texture.is_none() {
@@ -159,6 +167,10 @@ impl Studio {
             .is_some_and(|start| start.elapsed() >= Duration::from_secs(2))
     }
     fn live_ui(&mut self, ui: &mut egui::Ui) {
+        if self.deck.list.len() > 1 {
+            self.scenes_ui(ui);
+            ui.separator();
+        }
         let s = self.session.as_ref().unwrap();
         if s.rehearsal {
             ui.colored_label(GREEN, "Ensayo local · Sin publicar ni guardar");
@@ -210,6 +222,7 @@ impl Studio {
         self.want_preview = false;
         self.texture = None;
         self.dark_since = None;
+        self.store_scene();
         match self.start(mode) {
             Ok(s) => {
                 if s.rehearsal {
@@ -226,6 +239,7 @@ impl Studio {
         ctx.request_repaint();
     }
     pub fn workspace(&mut self, ctx: &egui::Context, status: &str) {
+        self.shortcuts(ctx);
         let mut action = None;
         let busy = self.session.is_some();
         egui::TopBottomPanel::top("header")
@@ -319,7 +333,9 @@ impl Studio {
                     } else if !busy && !self.desktop && self.mic == 0 {
                         ui.colored_label(Color32::GOLD, "Sin audio");
                     } else {
-                        ui.label(if self.source.hwnd == 0 {
+                        ui.label(if self.deck.current().card {
+                            "Cartel"
+                        } else if self.source.hwnd == 0 {
                             "Escritorio completo"
                         } else {
                             "Ventana seleccionada"
@@ -348,7 +364,10 @@ impl Studio {
                     ui.separator();
                 }
                 ui.horizontal(|ui| {
-                    for (i, name) in ["Estudio", "Destinos", "Chat"].iter().enumerate() {
+                    for (i, name) in ["Estudio", "Destinos", "Chat", "Escenas"]
+                        .iter()
+                        .enumerate()
+                    {
                         ui.selectable_value(&mut self.tab, i, RichText::new(*name).strong());
                     }
                 });
@@ -359,6 +378,7 @@ impl Studio {
                     .show(ui, |ui| match self.tab {
                         1 => self.routes.ui(ui),
                         2 => self.chat.ui(ui),
+                        3 => self.scenes_ui(ui),
                         _ => self.settings_ui(ui),
                     });
             });
@@ -379,7 +399,7 @@ fn layout_sizes() {
             mics: vec!["Sin micrófono".into()],
             ..Default::default()
         };
-        for tab in [0, 1, 2, 0] {
+        for tab in [0, 1, 2, 3, 0] {
             app.tab = tab;
             app.review = tab == 1;
             app.vertical = tab == 2;
@@ -396,6 +416,7 @@ fn layout_sizes() {
                 "Activar vista previa",
                 "Vista previa",
                 "Destinos",
+                "Escenas",
             ] {
                 let visible = out.shapes.iter().any(|paint| {
                     let egui::Shape::Text(t) = &paint.shape else {

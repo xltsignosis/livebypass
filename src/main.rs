@@ -3,8 +3,10 @@ mod audio;
 mod capture;
 mod chat;
 mod destinations;
+mod mixer;
 mod placement;
 mod preview;
+mod scenes;
 mod source;
 mod workspace;
 #[derive(Clone, Copy, PartialEq)]
@@ -92,6 +94,7 @@ fn endpoint(server: &str, key: &str) -> Option<String> {
     ))
 }
 struct Session {
+    mixer: Option<mixer::Mixer>,
     _capture: Option<capture::Capture>,
     dual: bool,
     rehearsal: bool,
@@ -131,6 +134,7 @@ impl Drop for Session {
 }
 #[derive(Default)]
 struct Studio {
+    deck: scenes::Deck,
     tab: usize,
     review: bool,
     dark_since: Option<Instant>,
@@ -181,6 +185,26 @@ impl Studio {
         if vertical {
             std::mem::swap(&mut w, &mut h)
         }
+        if self.deck.current().card {
+            let text: String = self
+                .deck
+                .current()
+                .text
+                .chars()
+                .filter(|c| c.is_alphanumeric() || " .!?¡¿-_".contains(*c))
+                .take(48)
+                .collect();
+            let size = (w * 9 / (10 * text.chars().count().max(1))).min(h / 9);
+            let [r, g, b] = self.deck.current().color;
+            let fg = if r as u32 * 3 + g as u32 * 6 + b as u32 > 1550 {
+                "black"
+            } else {
+                "white"
+            };
+            return format!(
+                r"scale={w}:{h},setsar=1,drawtext=fontfile='C\:/Windows/Fonts/segoeui.ttf':text='{text}':fontcolor={fg}:fontsize={size}:x=(w-tw)/2:y=(h-th)/2,format=yuv420p"
+            );
+        }
         if vertical && self.crop {
             format!("crop=w='min(iw,ih*9/16)':h='min(ih,iw*16/9)',scale={w}:{h}:flags=lanczos,setsar=1,format=yuv420p")
         } else {
@@ -224,7 +248,14 @@ impl Studio {
             "-thread_queue_size",
             "2",
         ]);
-        let capture = if cfg!(test) && local {
+        let mixer = if self.deck.list.len() > 1 {
+            Some(mixer::Mixer::start(self, &mut c, dual)?)
+        } else {
+            None
+        };
+        let capture = if mixer.is_some() {
+            None
+        } else if cfg!(test) && local && !self.deck.current().card {
             c.args([
                 "-re",
                 "-f",
@@ -276,7 +307,11 @@ impl Studio {
             ]);
         }
         let rate = format!("{}k", self.bitrate());
-        self.video(&mut c, false, dual);
+        if mixer.is_some() {
+            self.program(&mut c, dual);
+        } else {
+            self.video(&mut c, false, dual, false);
+        }
         if self.desktop {
             c.arg("-shortest");
         }
@@ -385,6 +420,9 @@ impl Studio {
         if let Some(window) = &capture {
             let _ = window.client.send(child.id());
         }
+        if let Some(m) = &mixer {
+            let _ = m.client.send(child.id());
+        }
         let audio = desktop.map(|d| d.feed(child.stdin.take().unwrap()));
         let image = preview::read(&mut child, self.layout(false, dual), self.repaint.clone());
         let out = child.stderr.take().unwrap();
@@ -427,6 +465,7 @@ impl Studio {
             }
         });
         Ok(Session {
+            mixer,
             _capture: capture,
             dual,
             rehearsal,
@@ -523,7 +562,7 @@ fn main() -> eframe::Result {
             }
             workspace::style(&cc.egui_ctx);
             let demo = std::env::args().any(|arg| arg == "--ensayo");
-            Ok(Box::new(Studio {
+            let mut app = Studio {
                 repaint: Some(cc.egui_ctx.clone()),
                 camera: usize::from(demo),
                 want_preview: demo,
@@ -533,7 +572,24 @@ fn main() -> eframe::Result {
                 cameras: devices("video"),
                 nvenc: true,
                 ..Default::default()
-            }))
+            };
+            if !demo {
+                if let Some(deck) = scenes::Deck::load() {
+                    app.deck = deck;
+                    app.apply_scene(app.deck.active);
+                }
+            }
+            if std::env::args().any(|arg| arg == "--escenas") {
+                app.tab = 3;
+                if app.deck.list.len() == 1 {
+                    app.deck.list.push(scenes::Scene {
+                        name: "Pausa".into(),
+                        card: true,
+                        ..Default::default()
+                    });
+                }
+            }
+            Ok(Box::new(app))
         }),
     )
 }
@@ -643,7 +699,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         thread::sleep(Duration::from_millis(700));
-        let app = Studio {
+        let mut app = Studio {
             routes: {
                 let mut r = destinations::Destinations::test_routes(4);
                 r.dual = true;
@@ -656,8 +712,39 @@ mod tests {
             crop: true,
             ..Default::default()
         };
-        let mut s = app.start(Mode::Live).unwrap();
-        thread::sleep(Duration::from_secs(7));
+        app.cameras = vec!["Sin cámara".into(), "Demo".into(), "Roja".into()];
+        app.store_scene();
+        app.deck.list.push(scenes::Scene {
+            card: true,
+            color: [0, 190, 30],
+            text: "Regreso pronto".into(),
+            ..Default::default()
+        });
+        app.session = Some(app.start(Mode::Live).unwrap());
+        let pid = app.session.as_ref().unwrap().child.id();
+        thread::sleep(Duration::from_secs(4));
+        app.switch_scene(1);
+        thread::sleep(Duration::from_secs(3));
+        let green = app
+            .session
+            .as_ref()
+            .unwrap()
+            .image
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|im| (im[(10, 10)], im[(im.size[0] - 10, 10)]));
+        app.deck.effect = scenes::Effect::Cut;
+        app.switch_scene(0);
+        thread::sleep(Duration::from_secs(4));
+        let mut s = app.session.take().unwrap();
+        let same_pid = pid == s.child.id();
+        let restored = s
+            .image
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|im| im[(im.size[0] - 35, im.size[1] - 30)].r() > 160);
         let frames = s.frames.load(Ordering::Relaxed);
         s.finish();
         drop(s);
@@ -680,6 +767,10 @@ mod tests {
                 "{frames} frames, {result:?}"
             );
         }
+        assert!(
+            same_pid && restored && green.is_some_and(|(a, b)| a.g() > 150 && b.g() > 150),
+            "restored {restored} green {green:?}"
+        );
     }
     #[test]
     #[ignore = "Requires NVENC and FFmpeg, uses a synthetic Full HD test pattern"]

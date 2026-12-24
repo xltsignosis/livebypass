@@ -89,7 +89,7 @@ impl Drop for Monitor {
     }
 }
 impl Studio {
-    pub fn video(&self, c: &mut Command, monitor: bool, dual: bool) {
+    pub fn video(&self, c: &mut Command, monitor: bool, dual: bool, render: bool) {
         let fps = self.fps();
         let layout = self.layout(monitor, dual);
         let size = format!("{}:{}", layout.width, layout.height);
@@ -119,7 +119,13 @@ impl Studio {
         if dual {
             graph = format!("[0:v]fps={fps},split=2[wide_in][tall_in];");
             if self.camera > 0 {
-                let idx = if self.desktop && self.mic != 0 { 3 } else { 2 };
+                let idx = if render {
+                    1
+                } else if self.desktop && self.mic != 0 {
+                    3
+                } else {
+                    2
+                };
                 graph.push_str(&format!(
                     "[{idx}:v]setpts=PTS-STARTPTS,split=2[wide_camera][tall_camera];"
                 ));
@@ -139,11 +145,19 @@ impl Studio {
                     let (x, y, w, h) = position.pixels(vertical, self.hd);
                     graph.push_str(&format!("[{name}_base];[{name}_camera]scale={w}:{h}:force_original_aspect_ratio=increase:force_divisible_by=2,crop={w}:{h},setsar=1[{name}_cam];[{name}_base][{name}_cam]overlay={x}:{y}:eof_action=pass"));
                 }
+                if render {
+                    graph.push_str(&format!("[{name}_out];"));
+                    continue;
+                }
                 graph.push_str(&format!(",split=2[{output}][{name}_small];[{name}_small]scale={dimensions}:flags=bicubic,setsar=1[{name}_preview];"));
             }
-            graph.push_str("[wide_preview][tall_preview]hstack=inputs=2");
+            if render {
+                graph.push_str("[tall_out]transpose=clock[rot];[wide_out][rot]hstack=inputs=2");
+            } else {
+                graph.push_str("[wide_preview][tall_preview]hstack=inputs=2");
+            }
         } else if self.camera > 0 {
-            let idx = if monitor {
+            let idx = if monitor || render {
                 1
             } else if self.desktop && self.mic != 0 {
                 3
@@ -165,6 +179,25 @@ impl Studio {
             if !monitor {
                 graph.push_str(&format!("[cam]overlay={x}:{y}:eof_action=pass"));
             }
+        }
+        if render {
+            graph.push_str(",format=yuv420p[render]");
+            c.args([
+                "-filter_complex_threads",
+                "2",
+                "-filter_complex",
+                &graph,
+                "-map",
+                "[render]",
+                "-c:v",
+                "rawvideo",
+                "-threads",
+                "1",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ]);
+            return;
         }
         if !monitor {
             if !dual {
@@ -204,7 +237,7 @@ impl Studio {
         let mut c = ff();
         c.args(["-loglevel", "error", "-threads", "1"]);
         let capture = self.capture_input(&mut c)?;
-        self.video(&mut c, true, false);
+        self.video(&mut c, true, false, false);
         Self::output(&mut c);
         let mut child = c
             .stdin(Stdio::null())
