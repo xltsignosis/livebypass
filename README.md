@@ -1,6 +1,6 @@
 # LiveBypass
 
-LiveBypass es una aplicación de escritorio para Windows que permite grabar la pantalla y transmitir a YouTube, Twitch, TikTok o Kick. La interfaz se llama **Rust Studio**. Está escrita en Rust con egui y usa FFmpeg para capturar, codificar y enviar vídeo y audio.
+LiveBypass es una aplicación de escritorio para Windows actualmente en fase de desarrollo que permite grabar la pantalla y transmitir a YouTube, Twitch, TikTok o Kick. La interfaz se llama **Rust Studio**. Está escrita en Rust con egui y usa FFmpeg para capturar, codificar y enviar vídeo y audio.
 
 ## Funciones
 
