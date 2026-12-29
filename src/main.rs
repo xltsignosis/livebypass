@@ -186,24 +186,7 @@ impl Studio {
             std::mem::swap(&mut w, &mut h)
         }
         if self.deck.current().card {
-            let text: String = self
-                .deck
-                .current()
-                .text
-                .chars()
-                .filter(|c| c.is_alphanumeric() || " .!?¡¿-_".contains(*c))
-                .take(48)
-                .collect();
-            let size = (w * 9 / (10 * text.chars().count().max(1))).min(h / 9);
-            let [r, g, b] = self.deck.current().color;
-            let fg = if r as u32 * 3 + g as u32 * 6 + b as u32 > 1550 {
-                "black"
-            } else {
-                "white"
-            };
-            return format!(
-                r"scale={w}:{h},setsar=1,drawtext=fontfile='C\:/Windows/Fonts/segoeui.ttf':text='{text}':fontcolor={fg}:fontsize={size}:x=(w-tw)/2:y=(h-th)/2,format=yuv420p"
-            );
+            return self.deck.current().card_filter(w, h);
         }
         if vertical && self.crop {
             format!("crop=w='min(iw,ih*9/16)':h='min(ih,iw*16/9)',scale={w}:{h}:flags=lanczos,setsar=1,format=yuv420p")

@@ -1,12 +1,54 @@
 use super::*;
 use placement::Placement;
 use serde::{Deserialize, Serialize};
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct Border {
+    pub pixels: u8,
+    pub color: [u8; 3],
+}
+impl Default for Border {
+    fn default() -> Self {
+        Self {
+            pixels: 0,
+            color: [83, 229, 181],
+        }
+    }
+}
+impl Border {
+    pub fn filter(self) -> String {
+        let [r, g, b] = self.color;
+        let width = self.pixels.min(16);
+        if width == 0 {
+            return String::new();
+        }
+        format!(",drawbox=x=0:y=0:w=iw:h=ih:color=0x{r:02x}{g:02x}{b:02x}:t={width}")
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Countdown {
+    pub seconds: u32,
+    pub finish: String,
+}
+impl Default for Countdown {
+    fn default() -> Self {
+        Self {
+            seconds: 300,
+            finish: "¡Empezamos!".into(),
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Scene {
     pub name: String,
     pub card: bool,
     pub text: String,
     pub color: [u8; 3],
+    #[serde(default)]
+    pub countdown: Option<Countdown>,
+    #[serde(default)]
+    pub border: Border,
     pub camera: String,
     pub wide: Placement,
     pub tall: Placement,
@@ -23,6 +65,8 @@ impl Default for Scene {
             card: false,
             text: "Enseguida vuelvo".into(),
             color: [24, 52, 78],
+            countdown: None,
+            border: Border::default(),
             camera: String::new(),
             wide: Placement::default(),
             tall: Placement::default(),
@@ -31,6 +75,47 @@ impl Default for Scene {
             window: false,
             source: Default::default(),
         }
+    }
+}
+impl Scene {
+    pub fn card_filter(&self, w: usize, h: usize) -> String {
+        let [r, g, b] = self.color;
+        let fg = if r as u32 * 3 + g as u32 * 6 + b as u32 > 1550 {
+            "black"
+        } else {
+            "white"
+        };
+        // Only the timer expression may contain FFmpeg expansion syntax.
+        let label = |input: &str, y: &str| {
+            let text: String = input
+                .chars()
+                .filter(|c| c.is_alphanumeric() || " .!?¡¿-_".contains(*c))
+                .take(48)
+                .collect();
+            let size = (w * 9 / (10 * text.chars().count().max(1))).min(h / 9);
+            format!(
+                r"drawtext=fontfile='C\:/Windows/Fonts/segoeui.ttf':text='{text}':fontcolor={fg}:fontsize={size}:x=(w-tw)/2:y={y}"
+            )
+        };
+        let mut graph = format!("scale={w}:{h},setsar=1,");
+        if let Some(timer) = &self.countdown {
+            let duration = timer.seconds.clamp(1, 5999);
+            let size = (w / 4).min(h / 5);
+            let title = label(&self.text, "h*0.36-th/2");
+            let end = label(&timer.finish, "(h-th)/2");
+            // Both canvases use the same presentation timestamp from the source.
+            let remaining = format!(r"max(0\,{duration}-floor(t))");
+            let clock = format!(
+                r"%{{eif\:trunc({remaining}/60)\:d\:2}}\:%{{eif\:mod({remaining}\,60)\:d\:2}}"
+            );
+            graph.push_str(&format!(
+                r"{title}:enable='lt(t,{duration})',drawtext=fontfile='C\:/Windows/Fonts/consolab.ttf':text='{clock}':fontcolor={fg}:fontsize={size}:x=(w-tw)/2:y=h*0.57-th/2:enable='lt(t,{duration})',{end}:enable='gte(t,{duration})'"
+            ));
+        } else {
+            graph.push_str(&label(&self.text, "(h-th)/2"));
+        }
+        graph.push_str(",format=yuv420p");
+        graph
     }
 }
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -71,6 +156,10 @@ impl Deck {
         }
         d.ms = d.ms.clamp(150, 1500);
         for item in &mut d.list {
+            item.border.pixels = item.border.pixels.min(16);
+            if let Some(timer) = &mut item.countdown {
+                timer.seconds = timer.seconds.clamp(1, 5999);
+            }
             for p in [&mut item.wide, &mut item.tall] {
                 p.x = p.x.clamp(0., 1.);
                 p.y = p.y.clamp(0., 1.);
@@ -269,7 +358,43 @@ impl Studio {
                 ui.label("Color de fondo");
                 ui.color_edit_button_srgb(&mut scene.color);
             });
-            changed |= ui.button("Actualizar vista").clicked();
+            let mut enabled = scene.countdown.is_some();
+            if ui.checkbox(&mut enabled, "Cuenta atrás").changed() {
+                scene.countdown = enabled.then(Countdown::default);
+                changed = true;
+            }
+            if let Some(timer) = &mut scene.countdown {
+                let (mut minutes, mut seconds) = (timer.seconds / 60, timer.seconds % 60);
+                ui.horizontal(|ui| {
+                    ui.label("Duración");
+                    ui.add(
+                        egui::DragValue::new(&mut minutes)
+                            .range(0..=99)
+                            .suffix(" min"),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut seconds)
+                            .range(0..=59)
+                            .suffix(" s"),
+                    );
+                });
+                timer.seconds = (minutes * 60 + seconds).max(1);
+                ui.label("Mensaje al terminar");
+                changed |= ui
+                    .add(
+                        egui::TextEdit::singleline(&mut timer.finish)
+                            .char_limit(48)
+                            .desired_width(f32::INFINITY),
+                    )
+                    .lost_focus();
+                timer
+                    .finish
+                    .retain(|c| c.is_alphanumeric() || " .!?¡¿-_".contains(c));
+                ui.weak(
+                    "Se reinicia al entrar en la escena. Al terminar, el cartel sigue visible.",
+                );
+            }
+            changed |= ui.button("Actualizar vista del cartel").clicked();
         } else {
             ui.label(self.source.name());
         }
@@ -322,6 +447,125 @@ impl Studio {
         ui.weak(
             "Las ventanas deben volver a seleccionarse al abrir la aplicación. El audio es común.",
         );
+    }
+}
+
+#[test]
+fn legacy_scene_and_custom_styles() {
+    let mut data = serde_json::to_value(Scene::default()).unwrap();
+    let fields = data.as_object_mut().unwrap();
+    fields.remove("countdown");
+    fields.remove("border");
+    let mut scene: Scene = serde_json::from_value(data).unwrap();
+    assert!(scene.countdown.is_none());
+    assert!(scene.border.filter().is_empty());
+    scene.border.pixels = 6;
+    scene.countdown = Some(Countdown {
+        seconds: 61,
+        finish: "Fin%{}'[]".into(),
+    });
+    let restored: Scene = serde_json::from_slice(&serde_json::to_vec(&scene).unwrap()).unwrap();
+    assert!(restored.border.filter().ends_with(":t=6"));
+    let graph = restored.card_filter(720, 1280);
+    assert!(graph.contains("text='Fin'"));
+    assert!(graph.contains("gte(t,61)"));
+}
+
+#[test]
+#[ignore = "Requires bundled FFmpeg and Windows fonts"]
+fn countdown_frames_and_camera_border() {
+    let scene = Scene {
+        card: true,
+        countdown: Some(Countdown {
+            seconds: 2,
+            finish: "Listos".into(),
+        }),
+        border: Border {
+            pixels: 6,
+            color: [255; 3],
+        },
+        ..Default::default()
+    };
+    for (w, h) in [(640, 360), (360, 640)] {
+        let graph = format!("{}{}", scene.card_filter(w, h), scene.border.filter());
+        let result = ff()
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=black:s=320x180:r=2",
+                "-vf",
+                &graph,
+                "-frames:v",
+                "6",
+                "-pix_fmt",
+                "gray",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success() && result.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let frames: Vec<_> = result.stdout.chunks_exact(w * h).collect();
+        assert_eq!(frames.len(), 6);
+        assert!(frames[0][2 * w + 2] > 230 && frames[0][10 * w + 10] < 20);
+        assert!(frames[0] == frames[1] && frames[1] != frames[2]);
+        assert!(frames[2] == frames[3] && frames[3] != frames[4]);
+        assert!(
+            frames[4] == frames[5] && frames[5][w * h / 3..w * h * 2 / 3].iter().any(|p| *p > 200)
+        );
+    }
+}
+
+#[test]
+#[ignore = "Requires bundled FFmpeg and Windows fonts"]
+fn border_in_rendered_canvases() {
+    use std::io::Read;
+    let mut app = Studio {
+        camera: 2,
+        ..Default::default()
+    };
+    app.deck.list[0] = Scene {
+        card: true,
+        countdown: Some(Countdown::default()),
+        border: Border {
+            pixels: 8,
+            color: [255; 3],
+        },
+        ..Default::default()
+    };
+    for dual in [false, true] {
+        let mut cmd = ff();
+        cmd.args(["-v", "error"]);
+        app.capture_input(&mut cmd).unwrap();
+        app.video(&mut cmd, false, dual, true);
+        let mut child = cmd
+            .stdout(Stdio::piped())
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stride = if dual { 2560 } else { 1280 };
+        let mut luma = vec![0u8; stride * 720];
+        let read = child.stdout.take().unwrap().read_exact(&mut luma);
+        let _ = child.kill();
+        let _ = child.wait();
+        read.unwrap();
+        for vertical in [false, true].into_iter().take(if dual { 2 } else { 1 }) {
+            let (x, y, _, _) = app.placement.pixels(vertical, false);
+            let pixel = |offset: u32| {
+                let (x, y) = (x + offset, y + offset);
+                let (col, row) = if vertical { (2559 - y, x) } else { (x, y) };
+                luma[row as usize * stride + col as usize]
+            };
+            assert!(pixel(3) > 225 && pixel(12) < 120);
+        }
     }
 }
 

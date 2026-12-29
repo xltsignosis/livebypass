@@ -81,6 +81,8 @@ impl Placement {
         tex: egui::TextureId,
         uv: Rect,
         edit: bool,
+        border: scenes::Border,
+        output_width: f32,
     ) {
         let r = self.rect(canvas);
         if edit {
@@ -158,6 +160,15 @@ impl Placement {
         }
         let r = self.rect(canvas);
         ui.painter().image(tex, r, uv, Color32::WHITE);
+        if border.pixels > 0 {
+            let width = border.pixels as f32 * canvas.width() / output_width;
+            let [red, green, blue] = border.color;
+            ui.painter().rect_stroke(
+                r.shrink(width / 2.),
+                0.,
+                (width, Color32::from_rgb(red, green, blue)),
+            );
+        }
         if edit {
             ui.painter().rect_stroke(r, 0., (2., GREEN));
             for p in [

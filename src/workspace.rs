@@ -57,6 +57,14 @@ impl Studio {
         ui.separator();
         section(ui, "CÁMARA");
         self.camera_controls(ui);
+        if self.camera != 0 {
+            let border = &mut self.deck.list[self.deck.active].border;
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Borde");
+                ui.add(egui::Slider::new(&mut border.pixels, 0..=16).suffix(" px"));
+                ui.color_edit_button_srgb(&mut border.color);
+            });
+        }
         ui.separator();
         section(ui, "AUDIO");
         ui.checkbox(&mut self.desktop, "Audio del escritorio");

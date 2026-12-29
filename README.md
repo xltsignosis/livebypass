@@ -39,12 +39,18 @@ En **Estudio** se eligen la fuente, la cámara, el audio y la calidad. **Destino
 ## Escenas y transiciones
 
 1. Abre **Escenas** antes de ensayar, grabar o emitir. **+ Escena** crea un cartel de pausa. **Duplicar** copia la configuración actual. Puedes preparar hasta nueve escenas.
-2. Cambia el nombre y elige **Captura** o **Cartel**. Para el cartel, escribe un texto breve, selecciona un color y pulsa **Actualizar vista**. En **Estudio** elige una fuente y ajusta la cámara para cada orientación. La selección del micrófono y del audio del sistema es común a todas las escenas.
+2. Cambia el nombre y elige **Captura** o **Cartel**. Para el cartel, escribe un texto breve, selecciona un color y pulsa **Actualizar vista del cartel**. En **Estudio** elige una fuente y ajusta la cámara para cada orientación. La selección del micrófono y del audio del sistema es común a todas las escenas.
 3. Pulsa **Guardar escenas en este equipo** para conservar la colección en `%LOCALAPPDATA%\LiveBypass\escenas.json`. Se cargará al iniciar. Las ventanas requieren volver a seleccionarlas. El archivo no incluye las claves de emisión.
 4. Con dos o más escenas, pulsa **Ensayar** y cambia de escena con los botones del panel o con **Ctrl + 1** a **Ctrl + 9** mientras Rust Studio tenga el foco y no estés escribiendo. Lo mismo funciona durante una grabación o un directo. Puedes elegir **Corte**, **Fundido** o **Paso a negro** y ajustar la duración de los fundidos entre 150 y 1500 ms.
 5. La escena de pausa mantiene el audio. El mezclador prepara la nueva imagen sin reiniciar la salida. Si ambas escenas usan la misma cámara física, puede mantenerse el último fotograma mientras se vuelve a abrir la cámara. Si la fuente falla, la salida pasa a negro y puedes elegir otra escena.
 
 Para abrir el panel con una escena de pausa adicional cuando solo hay una escena, ejecuta `.\Studio\RustStudio.exe --escenas`.
+
+### Cuenta atrás y borde de cámara
+
+En **Escenas → Cartel**, activa **Cuenta atrás**. Elige una duración de 1 segundo a 99 minutos y 59 segundos y escribe el mensaje final. Pulsa **Actualizar vista del cartel** para probarlo. La cuenta empieza de nuevo al iniciar una sesión o volver a la escena. Cuando termina, el mensaje sustituye al reloj y al título. Tú decides cuándo pasar a la siguiente escena.
+
+En **Estudio → Cámara**, selecciona una cámara y ajusta **Borde** entre 0 y 16 píxeles. El color y el grosor se aplican a ambos formatos de esa escena. Elige 0 para ocultarlo. Pulsa **Guardar escenas en este equipo** en **Escenas** para conservar ambos ajustes.
 
 ## Nitidez de la imagen
 

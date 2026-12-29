@@ -94,6 +94,11 @@ impl Studio {
         let layout = self.layout(monitor, dual);
         let size = format!("{}:{}", layout.width, layout.height);
         let mut graph = format!("[0:v]{},fps={fps}", self.filter(self.vertical));
+        let border = if monitor {
+            String::new()
+        } else {
+            self.deck.current().border.filter()
+        };
         if self.camera > 0 {
             if self.camera == 1 {
                 c.args([
@@ -143,7 +148,7 @@ impl Studio {
                 graph.push_str(&format!("[{name}_in]{}", self.filter(vertical)));
                 if self.camera > 0 {
                     let (x, y, w, h) = position.pixels(vertical, self.hd);
-                    graph.push_str(&format!("[{name}_base];[{name}_camera]scale={w}:{h}:force_original_aspect_ratio=increase:force_divisible_by=2,crop={w}:{h},setsar=1[{name}_cam];[{name}_base][{name}_cam]overlay={x}:{y}:eof_action=pass"));
+                    graph.push_str(&format!("[{name}_base];[{name}_camera]scale={w}:{h}:force_original_aspect_ratio=increase:force_divisible_by=2,crop={w}:{h},setsar=1{border}[{name}_cam];[{name}_base][{name}_cam]overlay={x}:{y}:eof_action=pass"));
                 }
                 if render {
                     graph.push_str(&format!("[{name}_out];"));
@@ -175,7 +180,7 @@ impl Studio {
             } else {
                 (w, h)
             };
-            graph.push_str(&format!("[base];[{idx}:v]setpts=PTS-STARTPTS,scale={w}:{h}:force_original_aspect_ratio=increase:force_divisible_by=2,crop={w}:{h},setsar=1[cam];[base]"));
+            graph.push_str(&format!("[base];[{idx}:v]setpts=PTS-STARTPTS,scale={w}:{h}:force_original_aspect_ratio=increase:force_divisible_by=2,crop={w}:{h},setsar=1{border}[cam];[base]"));
             if !monitor {
                 graph.push_str(&format!("[cam]overlay={x}:{y}:eof_action=pass"));
             }
@@ -416,6 +421,8 @@ impl Studio {
                                 t.id(),
                                 egui::Rect::from_min_max(egui::pos2(0., cut), egui::pos2(1., 1.)),
                                 self.editing,
+                                self.deck.current().border,
+                                if self.vertical {if self.hd {1080.} else {720.}} else if self.hd {1920.} else {1280.},
                             );
                         }
                     } else {
