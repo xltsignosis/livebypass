@@ -1,4 +1,5 @@
 use super::*;
+mod accounts;
 use serde_json::{json, Value};
 use std::{
     collections::VecDeque,
@@ -12,6 +13,99 @@ struct Line {
     platform: usize,
     name: String,
     text: String,
+}
+// A private working directory keeps viewer text out of filter syntax and command lines.
+pub struct Highlight {
+    dir: std::path::PathBuf,
+    shown: Option<String>,
+    failed: bool,
+}
+impl Highlight {
+    pub fn open(c: &mut Command) -> std::io::Result<Self> {
+        let id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("LiveBypass-{}-{id}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let overlay = Self {
+            dir,
+            shown: None,
+            failed: false,
+        };
+        std::fs::write(overlay.dir.join("chat.txt"), "")?;
+        c.current_dir(&overlay.dir);
+        Ok(overlay)
+    }
+    fn update(&mut self, text: Option<String>) {
+        let tmp = self.dir.join("next.txt");
+        let result = std::fs::write(&tmp, text.as_deref().unwrap_or(""))
+            .and_then(|_| std::fs::rename(tmp, self.dir.join("chat.txt")));
+        self.failed = result.is_err();
+        if !self.failed {
+            self.shown = text;
+        }
+    }
+    pub fn filter(c: &Command, fps: u64) -> String {
+        if c.get_current_dir().is_none() {
+            return "null".into();
+        }
+        format!(
+            r"drawtext=fontfile='C\:/Windows/Fonts/segoeui.ttf':textfile=chat.txt:expansion=none:reload={}:fontsize=min(w\,h)/32:fontcolor=white:line_spacing=4:box=1:boxcolor=0x101926@0.90:boxborderw=0:x=w*0.05:y=h*0.84-th:fix_bounds=1",
+            (fps / 5).max(1)
+        )
+    }
+}
+impl Drop for Highlight {
+    fn drop(&mut self) {
+        for file in ["chat.txt", "next.txt"] {
+            let _ = std::fs::remove_file(self.dir.join(file));
+        }
+        let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+impl Line {
+    fn caption(&self) -> String {
+        let mut output = format!(
+            " {} · {} ",
+            SERVICES[self.platform],
+            self.name.chars().take(16).collect::<String>()
+        );
+        let chars: Vec<_> = self
+            .text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(109)
+            .collect();
+        let mut rest = chars.as_slice();
+        for _ in 0..4 {
+            if rest.is_empty() {
+                break;
+            }
+            let count = if rest.len() <= 27 {
+                rest.len()
+            } else {
+                rest[..=27]
+                    .iter()
+                    .rposition(|c| *c == ' ')
+                    .filter(|n| *n > 0)
+                    .unwrap_or(27)
+            };
+            output.push_str("\n ");
+            output.extend(&rest[..count]);
+            output.push(' ');
+            rest = &rest[count..];
+            if rest.first() == Some(&' ') {
+                rest = &rest[1..];
+            }
+        }
+        if !rest.is_empty() {
+            output.push('…');
+        }
+        output
+    }
 }
 fn clean(s: &str, max: usize) -> String {
     let mut tag = false;
@@ -58,10 +152,16 @@ fn parse(v: &Value) -> Option<Line> {
 }
 #[derive(Default)]
 struct Inbox {
+    direct: [bool; 4],
     status: &'static str,
     lines: VecDeque<Line>,
 }
 impl Inbox {
+    fn bridge(&mut self, line: Line) {
+        if !self.direct[line.platform] {
+            self.push(line);
+        }
+    }
     fn push(&mut self, line: Line) {
         if self.lines.len() >= 150 {
             self.lines.pop_front();
@@ -71,6 +171,7 @@ impl Inbox {
 }
 #[derive(Default)]
 pub struct Chat {
+    accounts: accounts::Accounts,
     room: String,
     hosted: bool,
     port: u16,
@@ -106,7 +207,13 @@ fn listen(url: &str, room: &str, stop: &AtomicBool, inbox: &Mutex<Inbox>) -> Res
             json!({"join":room,"in":4,"out":3}).to_string().into(),
         ))
         .map_err(|_| ())?;
-    inbox.lock().unwrap().status = "Conector activo";
+    {
+        let mut q = inbox.lock().unwrap();
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        q.status = "Conector activo";
+    }
     while !stop.load(Ordering::Relaxed) {
         match socket.read() {
             Ok(Message::Text(s)) => {
@@ -117,7 +224,10 @@ fn listen(url: &str, room: &str, stop: &AtomicBool, inbox: &Mutex<Inbox>) -> Res
                         .unwrap_or(std::slice::from_ref(&v))
                     {
                         if let Some(line) = parse(msg) {
-                            inbox.lock().unwrap().push(line)
+                            let mut q = inbox.lock().unwrap();
+                            if !stop.load(Ordering::Acquire) {
+                                q.bridge(line);
+                            }
                         }
                     }
                 }
@@ -143,11 +253,16 @@ impl Chat {
         if let Some(stop) = self.stop.take() {
             stop.store(true, Ordering::Relaxed);
         }
-        self.inbox = Default::default();
+        let mut q = self.inbox.lock().unwrap();
+        q.status = "";
+        let direct = q.direct;
+        q.lines.retain(|line| direct[line.platform]);
         self.demo = false;
     }
     fn connect(&mut self) {
-        self.disconnect();
+        if self.demo || self.stop.is_some() {
+            self.disconnect();
+        }
         let stop = Arc::new(AtomicBool::new(false));
         self.stop = Some(stop.clone());
         let inbox = self.inbox.clone();
@@ -161,7 +276,13 @@ impl Chat {
         thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 let _ = listen(&url, &room, &stop, &inbox);
-                inbox.lock().unwrap().status = "Sin conexión · reintentando";
+                {
+                    let mut q = inbox.lock().unwrap();
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    q.status = "Sin conexión · reintentando";
+                }
                 for _ in 0..30 {
                     if stop.load(Ordering::Relaxed) {
                         return;
@@ -172,7 +293,7 @@ impl Chat {
         });
     }
     pub fn demo(&mut self) {
-        if self.stop.is_some() {
+        if self.stop.is_some() || self.accounts.any() {
             return;
         }
         self.disconnect();
@@ -195,7 +316,28 @@ impl Chat {
             });
         }
     }
-    pub fn ui(&mut self, ui: &mut egui::Ui) {
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        mut overlay: Option<&mut Highlight>,
+        routes: &mut destinations::Destinations,
+        busy: bool,
+    ) {
+        if let Some(h) = overlay.as_deref_mut() {
+            if h.failed {
+                ui.colored_label(
+                    Color32::GOLD,
+                    "No se pudo actualizar el destacado. Vuelve a intentarlo.",
+                );
+            }
+            if let Some(text) = &h.shown {
+                ui.colored_label(GREEN, "En pantalla");
+                ui.label(text);
+                if ui.button("Quitar de pantalla").clicked() {
+                    h.update(None);
+                }
+            }
+        }
         ui.horizontal_wrapped(|ui| {
             ui.strong("Chat unificado");
             if self.stop.is_some() || self.demo {
@@ -205,54 +347,87 @@ impl Chat {
                     .button(if self.demo {
                         "Salir de prueba"
                     } else {
-                        "Desconectar"
+                        "Desconectar SSN"
                     })
                     .clicked()
                 {
+                    if let Some(h) = overlay.as_deref_mut() {
+                        h.update(None);
+                    }
                     self.disconnect();
                 }
                 if ui.button("Limpiar").clicked() {
+                    if let Some(h) = overlay.as_deref_mut() {
+                        h.update(None);
+                    }
                     self.inbox.lock().unwrap().lines.clear();
                 }
             }
         });
-        if self.stop.is_none() && !self.demo {
-            if self.port == 0 {
-                self.port = 3003;
+        if !self.demo {
+            egui::CollapsingHeader::new("Cuentas y conexiones")
+                .default_open(!busy)
+                .show(ui, |ui| {
+                    let before = self.accounts.connected_mask();
+                    self.accounts.ui(ui, &self.inbox, routes, busy);
+                    if before & !self.accounts.connected_mask() != 0 {
+                        if let Some(h) = overlay.as_deref_mut() {
+                            h.update(None);
+                        }
+                    }
+                    if self.stop.is_none() {
+                        if self.port == 0 {
+                            self.port = 3003;
+                        }
+                        ui.separator();
+                        ui.strong("TikTok y Kick · Social Stream Ninja");
+                        ui.collapsing("Opciones avanzadas de conexión", |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.selectable_value(&mut self.hosted, false, "Local");
+                                ui.selectable_value(&mut self.hosted, true, "Servidor de SSN");
+                                if !self.hosted {
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.port)
+                                            .range(1..=65535)
+                                            .prefix("Puerto "),
+                                    );
+                                }
+                            });
+                        });
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.room)
+                                .password(true)
+                                .hint_text("ID de sesión de SSN, no la clave de emisión")
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    !self.room.trim().is_empty(),
+                                    egui::Button::new("Conectar SSN"),
+                                )
+                                .clicked()
+                            {
+                                self.connect();
+                            }
+                            if !self.accounts.any() && ui.button("Probar mensajes").clicked() {
+                                self.demo();
+                            }
+                        });
+                    }
+                });
+            if !self.accounts.any() && self.stop.is_none() && !self.demo {
+                return;
             }
-            ui.label("Social Stream Ninja · Activa el envío de mensajes al servidor API.");
-            ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut self.hosted, false, "Local");
-                ui.selectable_value(&mut self.hosted, true, "Servidor de SSN");
-                if !self.hosted {
-                    ui.add(
-                        egui::DragValue::new(&mut self.port)
-                            .range(1..=65535)
-                            .prefix("Puerto "),
-                    );
+            if self.accounts.any()
+                && self.stop.is_none()
+                && ui.small_button("Limpiar chat").clicked()
+            {
+                if let Some(h) = overlay.as_deref_mut() {
+                    h.update(None);
                 }
-            });
-            ui.add(
-                egui::TextEdit::singleline(&mut self.room)
-                    .password(true)
-                    .hint_text("ID de sesión de SSN, no la clave de emisión")
-                    .desired_width(f32::INFINITY),
-            );
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        !self.room.trim().is_empty(),
-                        egui::Button::new("Conectar chat"),
-                    )
-                    .clicked()
-                {
-                    self.connect();
-                }
-                if ui.button("Probar mensajes").clicked() {
-                    self.demo();
-                }
-            });
-            return;
+                self.inbox.lock().unwrap().lines.clear();
+            }
         }
         ui.ctx().request_repaint_after(Duration::from_millis(200));
         let q = self.inbox.lock().unwrap();
@@ -275,6 +450,15 @@ impl Chat {
                         ui.colored_label(color, SERVICES[line.platform]);
                         ui.strong(&line.name);
                         ui.label(&line.text);
+                        if let Some(h) = overlay.as_deref_mut() {
+                            if ui
+                                .small_button("Destacar")
+                                .on_hover_text("Mostrar en todos los destinos")
+                                .clicked()
+                            {
+                                h.update(Some(line.caption()));
+                            }
+                        }
                     });
                 }
             });
@@ -283,6 +467,85 @@ impl Chat {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bridge_skips_only_active_direct_chats() {
+        let mut inbox = Inbox::default();
+        inbox.direct[1] = true;
+        for platform in [0, 1, 2, 3] {
+            inbox.bridge(Line {
+                platform,
+                name: "Luna".into(),
+                text: "Hola".into(),
+            });
+        }
+        assert_eq!(
+            inbox.lines.iter().map(|l| l.platform).collect::<Vec<_>>(),
+            [0, 2, 3]
+        );
+        inbox.direct[1] = false;
+        inbox.bridge(Line {
+            platform: 1,
+            name: "Sol".into(),
+            text: "Hola".into(),
+        });
+        assert_eq!(inbox.lines.len(), 4);
+    }
+    #[test]
+    #[ignore = "Uses bundled FFmpeg"]
+    fn live_caption() {
+        use std::io::Read;
+        let mut cmd = ff();
+        let mut caption = Highlight::open(&mut cmd).unwrap();
+        let graph = Highlight::filter(&cmd, 10);
+        let mut child = cmd
+            .args([
+                "-v",
+                "error",
+                "-re",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=black:s=360x640:r=10:d=5",
+                "-vf",
+                &graph,
+                "-pix_fmt",
+                "gray",
+                "-threads",
+                "1",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut frame = vec![0; 360 * 640];
+        let mut sample = |count| {
+            for _ in 0..count {
+                child
+                    .stdout
+                    .as_mut()
+                    .unwrap()
+                    .read_exact(&mut frame)
+                    .unwrap();
+            }
+            frame.iter().any(|p| *p > 180)
+        };
+        assert!(!sample(1));
+        caption.update(Some(
+            Line {
+                platform: 1,
+                name: "Sol".into(),
+                text: "¡Hola! 100% %{pts} '[test]'".into(),
+            }
+            .caption(),
+        ));
+        assert!(sample(9));
+        caption.update(None);
+        assert!(!sample(9));
+        let _ = child.kill();
+        let _ = child.wait();
+    }
     #[test]
     fn socket() {
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

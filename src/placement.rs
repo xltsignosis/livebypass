@@ -81,7 +81,7 @@ impl Placement {
         tex: egui::TextureId,
         uv: Rect,
         edit: bool,
-        border: scenes::Border,
+        scene: &scenes::Scene,
         output_width: f32,
     ) {
         let r = self.rect(canvas);
@@ -159,13 +159,38 @@ impl Placement {
             }
         }
         let r = self.rect(canvas);
-        ui.painter().image(tex, r, uv, Color32::WHITE);
+        let border = scene.border;
+        let (area, uv) = if scene.mask == effects::Mask::Circle {
+            (
+                Rect::from_center_size(r.center(), Vec2::splat(r.height())),
+                Rect::from_center_size(uv.center(), Vec2::new(uv.width() * 9. / 16., uv.height())),
+            )
+        } else {
+            (r, uv)
+        };
+        let radius = scene.mask.radius(area.height());
+        let painter = ui.painter_at(canvas);
+        let scale = canvas.width() / output_width;
+        if scene.shadow {
+            for i in 0..12 {
+                let spread = i as f32 * scale * 1.5;
+                painter.rect_filled(
+                    area.translate(Vec2::new(0., 8. * scale)).expand(spread),
+                    radius + spread,
+                    Color32::from_black_alpha(17),
+                );
+            }
+        }
+        let mut image = egui::epaint::RectShape::filled(area, radius, Color32::WHITE);
+        image.fill_texture_id = tex;
+        image.uv = uv;
+        painter.add(image);
         if border.pixels > 0 {
             let width = border.pixels as f32 * canvas.width() / output_width;
             let [red, green, blue] = border.color;
             ui.painter().rect_stroke(
-                r.shrink(width / 2.),
-                0.,
+                area.shrink(width / 2.),
+                (radius - width / 2.).max(0.),
                 (width, Color32::from_rgb(red, green, blue)),
             );
         }

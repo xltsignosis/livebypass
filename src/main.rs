@@ -3,9 +3,12 @@ mod audio;
 mod capture;
 mod chat;
 mod destinations;
+mod effects;
 mod mixer;
+mod obs;
 mod placement;
 mod preview;
+mod recording;
 mod scenes;
 mod source;
 mod workspace;
@@ -94,6 +97,10 @@ fn endpoint(server: &str, key: &str) -> Option<String> {
     ))
 }
 struct Session {
+    live: bool,
+    recording_bytes: u64,
+    checked_file: Option<Instant>,
+    highlight: Option<chat::Highlight>,
     mixer: Option<mixer::Mixer>,
     _capture: Option<capture::Capture>,
     dual: bool,
@@ -134,6 +141,11 @@ impl Drop for Session {
 }
 #[derive(Default)]
 struct Studio {
+    space: recording::Space,
+    record_live: bool,
+    record_portrait: bool,
+    hide_preview: bool,
+    import: Option<obs::Import>,
     deck: scenes::Deck,
     tab: usize,
     review: bool,
@@ -198,23 +210,14 @@ impl Studio {
         let local = mode == Mode::Record;
         let rehearsal = mode == Mode::Rehearse;
         let dual = self.routes.dual && !local;
-        let file = local.then(|| {
-            format!(
-                "Prueba-{}.mp4",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs()
-            )
-        });
-        let dest = match &file {
-            Some(f) => std::env::current_exe()
-                .unwrap()
-                .with_file_name(f)
+        let backup = mode == Mode::Live && self.record_live;
+        let file = (local || backup).then(|| recording::name(backup));
+        let dest = match mode {
+            Mode::Record => recording::path(file.as_deref().unwrap())?
                 .to_string_lossy()
                 .into_owned(),
-            None if rehearsal => "NUL".to_string(),
-            None => self.routes.url()?,
+            Mode::Rehearse => "NUL".to_string(),
+            Mode::Live => self.routes.output(file.as_deref(), self.record_portrait)?,
         };
         let mut c = ff();
         c.args([
@@ -290,6 +293,7 @@ impl Studio {
             ]);
         }
         let rate = format!("{}k", self.bitrate());
+        let highlight = chat::Highlight::open(&mut c).ok();
         if mixer.is_some() {
             self.program(&mut c, dual);
         } else {
@@ -343,7 +347,7 @@ impl Studio {
                 "zerolatency",
             ]);
         }
-        let multi = mode == Mode::Live && self.routes.count() > 1;
+        let multi = mode == Mode::Live && (self.routes.count() > 1 || backup);
         if dual && rehearsal {
             c.args(["-flags:v", "+global_header", "-flags:a", "+global_header"]);
         }
@@ -360,6 +364,7 @@ impl Studio {
             ]);
         }
         if local {
+            c.args(["-movflags", recording::FLAGS, "-flush_packets", "1"]);
             if self.nvenc {
                 c.args(["-qp", "18"]);
             } else {
@@ -418,12 +423,7 @@ impl Studio {
         thread::spawn(move || {
             for line in BufReader::new(out).lines().map_while(Result::ok) {
                 if multi && line.contains("failed") {
-                    if let Some(i) = line
-                        .split_once("Slave muxer #")
-                        .and_then(|(_, s)| s.split_whitespace().next())
-                        .and_then(|s| s.parse::<u32>().ok())
-                        .filter(|i| *i < 4)
-                    {
+                    if let Some(i) = recording::failed_output(&line) {
                         failures.fetch_or(1 << i, Ordering::Relaxed);
                     }
                 }
@@ -448,6 +448,10 @@ impl Studio {
             }
         });
         Ok(Session {
+            live: mode == Mode::Live,
+            recording_bytes: 0,
+            checked_file: None,
+            highlight,
             mixer,
             _capture: capture,
             dual,
@@ -469,6 +473,7 @@ impl eframe::App for Studio {
         let fps = self.fps();
         let mut status = "En espera".to_owned();
         if let Some(s) = &mut self.session {
+            s.check_file();
             ctx.request_repaint_after(Duration::from_millis(500));
             let n = s.frames.load(Ordering::Relaxed);
             status = if let Some(t) = s.stop {
@@ -483,8 +488,15 @@ impl eframe::App for Studio {
                     "{} · {:02}:{:02}",
                     if s.rehearsal {
                         "Ensayo local"
-                    } else if s.file.is_some() {
+                    } else if !s.live {
                         "Grabando"
+                    } else if s.file.is_some()
+                        && s.failed.load(Ordering::Relaxed) & ((1 << self.routes.count()) - 1)
+                            == (1 << self.routes.count()) - 1
+                    {
+                        "Sin envío"
+                    } else if s.file.is_some() && !s.copy_failed(self.routes.count()) {
+                        "Directo + MP4"
                     } else {
                         "Enviando"
                     },
@@ -495,7 +507,9 @@ impl eframe::App for Studio {
             if let Ok(Some(code)) = s.child.try_wait() {
                 self.message = if code.success() && n > 0 && s.stop.is_some() {
                     match &s.file {
-                        Some(name) => format!("Guardado junto al programa como {name}"),
+                        Some(_) if s.copy_failed(self.routes.count()) => "El directo terminó con un error en la copia local. Revisa el archivo.".into(),
+                        Some(name) if recording::has_fragment(name) => format!("Guardado junto al programa como {name}"),
+                        Some(_) => "No se pudo confirmar la grabación. Revisa el archivo y el espacio disponible.".into(),
                         None if s.rehearsal => {
                             "Ensayo finalizado. No se publicó ni se guardó vídeo.".into()
                         }
@@ -505,7 +519,7 @@ impl eframe::App for Studio {
                     "No arrancó. Prueba CPU · x264 y revisa el audio y el destino.".into()
                 } else if s.rehearsal {
                     "No se pudo completar el ensayo. Comprueba la cámara, el audio y el codificador.".into()
-                } else if s.file.is_some() {
+                } else if !s.live {
                     "Falló la grabación. Revisa la captura, el micrófono y el espacio disponible."
                         .into()
                 } else {
@@ -525,6 +539,7 @@ fn main() -> eframe::Result {
         "Rust Studio",
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
+                .with_drag_and_drop(true)
                 .with_inner_size([1160., 750.])
                 .with_min_inner_size([830., 590.]),
             ..Default::default()
@@ -571,6 +586,9 @@ fn main() -> eframe::Result {
                         ..Default::default()
                     });
                 }
+            }
+            if std::env::args().any(|arg| arg == "--cuentas") {
+                app.tab = 2;
             }
             Ok(Box::new(app))
         }),

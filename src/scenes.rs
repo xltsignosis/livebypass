@@ -49,6 +49,10 @@ pub struct Scene {
     pub countdown: Option<Countdown>,
     #[serde(default)]
     pub border: Border,
+    #[serde(default)]
+    pub mask: effects::Mask,
+    #[serde(default)]
+    pub shadow: bool,
     pub camera: String,
     pub wide: Placement,
     pub tall: Placement,
@@ -67,6 +71,8 @@ impl Default for Scene {
             color: [24, 52, 78],
             countdown: None,
             border: Border::default(),
+            mask: Default::default(),
+            shadow: false,
             camera: String::new(),
             wide: Placement::default(),
             tall: Placement::default(),
@@ -436,6 +442,7 @@ impl Studio {
                 self.want_preview = false;
             }
         });
+        self.import_ui(ui);
         if ui.button("Guardar escenas en este equipo").clicked() {
             self.store_scene();
             self.message = if self.deck.save().is_some() {
@@ -541,7 +548,13 @@ fn border_in_rendered_canvases() {
         },
         ..Default::default()
     };
-    for dual in [false, true] {
+    for (dual, mask) in [
+        (false, effects::Mask::Rectangle),
+        (false, effects::Mask::Rounded),
+        (true, effects::Mask::Circle),
+    ] {
+        app.deck.list[0].mask = mask;
+        app.deck.list[0].shadow = mask != effects::Mask::Rectangle;
         let mut cmd = ff();
         cmd.args(["-v", "error"]);
         app.capture_input(&mut cmd).unwrap();
@@ -552,19 +565,35 @@ fn border_in_rendered_canvases() {
             .spawn()
             .unwrap();
         let stride = if dual { 2560 } else { 1280 };
-        let mut luma = vec![0u8; stride * 720];
-        let read = child.stdout.take().unwrap().read_exact(&mut luma);
+        let mut luma = vec![0u8; stride * 720 * 3 / 2];
+        let mut out = child.stdout.take().unwrap();
+        let read = (0..35).try_for_each(|_| out.read_exact(&mut luma));
+        drop(out);
         let _ = child.kill();
         let _ = child.wait();
         read.unwrap();
         for vertical in [false, true].into_iter().take(if dual { 2 } else { 1 }) {
-            let (x, y, _, _) = app.placement.pixels(vertical, false);
-            let pixel = |offset: u32| {
-                let (x, y) = (x + offset, y + offset);
+            let (x, y, w, h) = app.placement.pixels(vertical, false);
+            let x = if mask == effects::Mask::Circle {
+                x + (w - h) / 4 * 2
+            } else {
+                x
+            };
+            let sample = |x: u32, y: u32| {
                 let (col, row) = if vertical { (2559 - y, x) } else { (x, y) };
                 luma[row as usize * stride + col as usize]
             };
-            assert!(pixel(3) > 225 && pixel(12) < 120);
+            let pixel = |offset: u32| sample(x + offset, y + h / 2);
+            if mask != effects::Mask::Rectangle {
+                assert!(sample(x + 1, y + 1) < 100);
+                assert!(sample(x - 2, y + h / 2) < sample(20, 20));
+            }
+            assert!(
+                pixel(3) > 225 && pixel(12) < 120,
+                "{} {}",
+                pixel(3),
+                pixel(12)
+            );
         }
     }
 }

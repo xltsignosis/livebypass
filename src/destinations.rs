@@ -1,6 +1,7 @@
 use super::*;
 
 pub struct Destinations {
+    linked: [bool; 4],
     enabled: [bool; 4],
     server: [String; 4],
     key: [String; 4],
@@ -11,6 +12,7 @@ pub struct Destinations {
 impl Default for Destinations {
     fn default() -> Self {
         Self {
+            linked: [false; 4],
             enabled: [true, false, false, false],
             server: SERVERS.map(String::from),
             key: Default::default(),
@@ -21,6 +23,25 @@ impl Default for Destinations {
     }
 }
 impl Destinations {
+    pub fn linked(&self, i: usize) -> bool {
+        self.linked[i]
+    }
+    pub fn link(&mut self, i: usize, key: &str) {
+        if i > 1 || key.is_empty() {
+            return;
+        }
+        self.enabled[i] = true;
+        self.selected = i;
+        self.linked[i] = true;
+        self.server[i] = SERVERS[i].into();
+        self.key[i] = key.into();
+    }
+    pub fn unlink(&mut self, i: usize) {
+        if self.linked[i] {
+            self.key[i].clear();
+            self.linked[i] = false;
+        }
+    }
     pub fn count(&self) -> usize {
         self.enabled.iter().filter(|b| **b).count()
     }
@@ -49,6 +70,13 @@ impl Destinations {
         (self.count() - vertical, vertical)
     }
     pub fn url(&self) -> Result<String, &'static str> {
+        self.output(None, false)
+    }
+    pub fn output(
+        &self,
+        backup: Option<&str>,
+        record_portrait: bool,
+    ) -> Result<String, &'static str> {
         let mut urls = Vec::new();
         let (wide, tall) = self.formats();
         if self.dual && (wide == 0 || tall == 0) {
@@ -76,27 +104,32 @@ impl Destinations {
         }
         match urls.len() {
             0 => Err("Activa al menos un destino."),
-            1 => Ok(urls.remove(0).0),
-            _ => Ok(urls
-                .into_iter()
-                .map(|(url, portrait)| {
-                    let select = if !self.dual {
-                        ""
-                    } else if portrait {
-                        ":select=1,2"
-                    } else {
-                        ":select=0,2"
-                    };
-                    format!("[f=flv:onfail=ignore{select}]{url}")
-                })
-                .collect::<Vec<_>>()
-                .join("|")),
+            1 if backup.is_none() => Ok(urls.remove(0).0),
+            _ => {
+                let mut outputs = urls
+                    .into_iter()
+                    .map(|(url, portrait)| {
+                        let select = if !self.dual {
+                            ""
+                        } else if portrait {
+                            ":select=1,2"
+                        } else {
+                            ":select=0,2"
+                        };
+                        format!("[f=flv:onfail=ignore{select}]{url}")
+                    })
+                    .collect::<Vec<_>>();
+                if let Some(file) = backup {
+                    outputs.push(recording::tee(file, self.dual, record_portrait)?);
+                }
+                Ok(outputs.join("|"))
+            }
         }
     }
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         ui.strong("Destinos del directo");
         ui.weak(
-            "Marca dónde emitir. Configura el servidor y la clave de cada destino por separado.",
+            "Marca dónde emitir. Vincula Twitch y YouTube en Chat o introduce los datos manualmente.",
         );
         ui.horizontal_wrapped(|ui| {
             for (i, name) in SERVICES.iter().enumerate() {
@@ -112,37 +145,49 @@ impl Destinations {
             }
         });
         let i = self.selected;
-        ui.label(format!(
-            "Servidor de {} · dirección a la que se envía el vídeo",
-            SERVICES[i]
-        ));
-        if SERVERS[i].is_empty() {
-            ui.weak("Pega la URL RTMP o RTMPS de tu panel de emisión. RTMPS cifra la conexión.");
+        if self.linked[i] {
+            ui.colored_label(GREEN, "Destino vinculado · Servidor oficial");
+            if ui
+                .small_button("Quitar clave y configurar manualmente")
+                .clicked()
+            {
+                self.unlink(i);
+            }
         } else {
-            ui.horizontal_wrapped(|ui| {
-                ui.weak(if self.server[i] == SERVERS[i] {
-                    "Servidor predeterminado listo"
-                } else {
-                    "Servidor personalizado"
+            ui.label(format!(
+                "Servidor de {} · dirección a la que se envía el vídeo",
+                SERVICES[i]
+            ));
+            if SERVERS[i].is_empty() {
+                ui.weak(
+                    "Pega la URL RTMP o RTMPS de tu panel de emisión. RTMPS cifra la conexión.",
+                );
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.weak(if self.server[i] == SERVERS[i] {
+                        "Servidor predeterminado listo"
+                    } else {
+                        "Servidor personalizado"
+                    });
+                    if self.server[i] != SERVERS[i] && ui.small_button("Restaurar").clicked() {
+                        self.server[i] = SERVERS[i].into();
+                    }
                 });
-                if self.server[i] != SERVERS[i] && ui.small_button("Restaurar").clicked() {
-                    self.server[i] = SERVERS[i].into();
-                }
-            });
+            }
+            let custom = self.server[i] != SERVERS[i];
+            ui.add(
+                egui::TextEdit::singleline(&mut self.server[i])
+                    .password(custom)
+                    .hint_text("URL del servidor · rtmps://…")
+                    .desired_width(f32::INFINITY),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.key[i])
+                    .password(true)
+                    .hint_text(format!("Clave de {}", SERVICES[i]))
+                    .desired_width(f32::INFINITY),
+            );
         }
-        let custom = self.server[i] != SERVERS[i];
-        ui.add(
-            egui::TextEdit::singleline(&mut self.server[i])
-                .password(custom)
-                .hint_text("URL del servidor · rtmps://…")
-                .desired_width(f32::INFINITY),
-        );
-        ui.add(
-            egui::TextEdit::singleline(&mut self.key[i])
-                .password(true)
-                .hint_text(format!("Clave de {}", SERVICES[i]))
-                .desired_width(f32::INFINITY),
-        );
         let complete = (0..4)
             .filter(|&n| self.enabled[n] && endpoint(&self.server[n], &self.key[n]).is_some())
             .count();
@@ -182,6 +227,11 @@ impl Destinations {
         }
     }
     #[cfg(test)]
+    pub fn local_test_server(&mut self, i: usize, server: &str) {
+        assert!(server.starts_with("rtmp://127.0.0.1:"));
+        self.server[i] = server.to_string();
+    }
+    #[cfg(test)]
     pub fn test_routes(n: usize) -> Self {
         let mut d = Self::default();
         for i in 0..n {
@@ -191,6 +241,19 @@ impl Destinations {
         }
         d
     }
+}
+#[test]
+fn linked_destinations_use_only_official_servers() {
+    let mut routes = Destinations::test_routes(2);
+    routes.link(0, "yt-test");
+    routes.link(1, "tv-test");
+    let url = routes.url().unwrap();
+    assert!(!url.contains("127.0.0.1"));
+    assert!(url.contains("rtmps://a.rtmps.youtube.com/live2/yt-test"));
+    assert!(url.contains("rtmps://live.twitch.tv/app/tv-test"));
+    routes.unlink(0);
+    assert!(routes.key[0].is_empty() && routes.url().is_err());
+    assert_eq!(routes.key[1], "tv-test");
 }
 #[test]
 fn safe_routes() {

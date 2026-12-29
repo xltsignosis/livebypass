@@ -6,7 +6,7 @@ LiveBypass es una aplicación de escritorio para Windows actualmente en fase de 
 
 - Transmisión por RTMP o RTMPS simultánea a un máximo de cuatro destinos con una codificación por formato de vídeo.
 - Chat de solo lectura con los últimos 150 mensajes de las cuatro plataformas en un panel.
-- Grabación local en MP4 con vídeo H.264 y audio AAC.
+- Grabación local en MP4 fragmentado con vídeo H.264 y audio AAC. Copia opcional del directo sin otra codificación.
 - Salida a 720p o 1080p en horizontal o vertical, con recorte opcional.
 - Selección de 15, 24, 25, 30, 48, 50 o 60 FPS.
 - Codificación por CPU con x264 o por GPU con NVIDIA NVENC.
@@ -46,11 +46,19 @@ En **Estudio** se eligen la fuente, la cámara, el audio y la calidad. **Destino
 
 Para abrir el panel con una escena de pausa adicional cuando solo hay una escena, ejecuta `.\Studio\RustStudio.exe --escenas`.
 
-### Cuenta atrás y borde de cámara
+### Cuenta atrás y efectos de cámara
 
 En **Escenas → Cartel**, activa **Cuenta atrás**. Elige una duración de 1 segundo a 99 minutos y 59 segundos y escribe el mensaje final. Pulsa **Actualizar vista del cartel** para probarlo. La cuenta empieza de nuevo al iniciar una sesión o volver a la escena. Cuando termina, el mensaje sustituye al reloj y al título. Tú decides cuándo pasar a la siguiente escena.
 
-En **Estudio → Cámara**, selecciona una cámara y ajusta **Borde** entre 0 y 16 píxeles. El color y el grosor se aplican a ambos formatos de esa escena. Elige 0 para ocultarlo. Pulsa **Guardar escenas en este equipo** en **Escenas** para conservar ambos ajustes.
+En **Estudio → Cámara**, selecciona una cámara y elige **Rectangular**, **Redondeada** o **Circular**. La máscara circular recorta el centro de la imagen. Puedes activar **Sombra suave** y ajustar el color y grosor del **Borde** entre 0 y 16 píxeles. Elige 0 para ocultarlo. Los efectos se aplican a ambos formatos de esa escena. Pulsa **Guardar escenas en este equipo** en **Escenas** para conservar los ajustes.
+
+### Importar escenas de OBS Studio
+
+1. Abre **Escenas → Importar desde OBS**. Selecciona una colección local, arrastra el archivo JSON exportado desde OBS Studio o pega su ruta.
+2. Indica el ancho y alto del lienzo original en píxeles y pulsa **Revisar colección**. Selecciona las escenas y pulsa **Añadir seleccionadas**. La colección actual conserva sus escenas y admite nueve en total.
+3. Revisa las escenas en **Estudio**. Vuelve a elegir la pantalla, ventana o juego que quieras capturar. Revisa la posición de la cámara y el recorte en ambos formatos. Pulsa **Guardar escenas en este equipo** para conservar la colección.
+
+La importación conserva nombres y orden, aproxima la posición de una cámara DirectShow y convierte color y texto estático en un cartel cuando no hay captura. Si el dispositivo no coincide, tendrás que elegirlo. No se importan audio, claves, destinos, filtros, grupos, escenas anidadas, navegadores ni archivos multimedia. Una escena sin fuentes compatibles se ofrece como cartel negro. La colección original de OBS queda intacta.
 
 ## Nitidez de la imagen
 
@@ -63,6 +71,16 @@ El MP4 se graba con calidad constante (CRF 18 en x264 o QP 18 en NVENC). Su tama
 Selecciona una webcam o **Cámara de prueba** en la pestaña **Estudio**. Pulsa **Editar cámara**, arrastra el interior del marco para moverlo o una de las cuatro esquinas para redimensionarlo. El marco se alinea con los bordes y el centro. Mantén Mayús al arrastrar para desactivar el ajuste. Usa las flechas para moverlo con precisión o Mayús y las flechas para dar pasos más grandes. **Listo** oculta el marco. El vídeo de la cámara se recorta al centro en formato 16:9. Ajusta la posición antes de iniciar una sesión. Se conserva hasta cerrar el programa.
 
 **Ensayar** captura y codifica el vídeo y el audio con los ajustes actuales. La salida se descarta en el equipo. No hace falta una clave, no se guarda un archivo y no se prueba la conexión a la plataforma. Pulsa **Detener** para volver a editar. Para abrir directamente el editor con el patrón de prueba, ejecuta `.\Studio\RustStudio.exe --ensayo`.
+
+## Grabar mientras emites
+
+En **Estudio → Grabación del directo** o en **Revisar directo**, activa **Guardar una copia MP4 del directo** antes de iniciar la sesión. Con doble lienzo, elige el formato horizontal o vertical de la copia. LiveBypass reutiliza los paquetes de vídeo y audio ya codificados. El archivo conserva la calidad del directo, los cambios de escena y los mensajes destacados. La opción empieza desactivada al abrir la aplicación. **Ensayar** sigue sin guardar archivos.
+
+Las copias se llaman `Directo-*.mp4` y las grabaciones independientes `Grabacion-*.mp4`. Ambas se guardan junto a RustStudio.exe. El panel muestra el tamaño del archivo, el espacio disponible y, para una copia del directo, el tiempo aproximado que cabe en el disco. Por debajo de 2 GiB se muestra una advertencia. Si el disco se retrasa, pueden faltar fotogramas en la copia. Comprueba el estado de envío por separado, ya que la grabación puede continuar aunque fallen los destinos.
+
+Los MP4 se escriben por fragmentos al llegar fotogramas clave, normalmente cada dos segundos. Tras un cierre inesperado pueden reproducirse los fragmentos completos que llegaron al disco. Es posible perder el último fragmento o una grabación muy breve. Usa **Detener** siempre que sea posible.
+
+Durante una sesión, **Ocultar vídeo** libera la textura y evita convertir los fotogramas de vista previa en imágenes de la interfaz. FFmpeg continúa generando vídeo y el programa sigue leyendo la salida para evitar bloqueos. **Mostrar vídeo** recupera la vista previa sin reiniciar la sesión.
 
 ## Multistream
 
@@ -78,17 +96,38 @@ De forma predeterminada todos los destinos comparten imagen y audio. FFmpeg dist
 4. Pulsa **Ensayar** para comprobar ambos encuadres juntos. **Grabar** guarda únicamente el lienzo seleccionado. El ensayo no envía vídeo a la red.
 5. Comprueba los FPS de codificación y la estimación de subida. El segundo formato necesita otro codificador. Si los FPS bajan, prueba 720p a 30 FPS o un único formato.
 
+## Vincular cuentas
+
+Abre **Chat → Cuentas y conexiones** o inicia Rust Studio con `--cuentas`. No hace falta abrir puertos en el router. Cada cuenta funciona por separado y puedes combinar las conexiones directas con Social Stream Ninja.
+
+- **Twitch**. Para leer el chat público, escribe un nombre de canal y pulsa **Leer chat**. Para acceder a tu propia cuenta y obtener la clave de emisión, pulsa **Vincular mi Twitch** y acepta el código en el navegador.
+- **YouTube**. Pulsa **Continuar con Google** y autoriza el acceso de lectura. LiveBypass consulta los destinos existentes de tu canal y espera un directo activo con chat. Si existen varios directos activos, muestra el primer chat disponible. Puedes actualizar la búsqueda con **Buscar directos**.
+- **Kick**. Pulsa **Vincular mi Kick** para consultar el canal y su estado. La [API de eventos](https://github.com/KickEngineering/KickDevDocs/blob/main/events/introduction.md) requiere un webhook público para recibir mensajes. El chat de Kick y el de TikTok se reciben con Social Stream Ninja. Introduce las claves de ambas plataformas en **Destinos**.
+
+Antes de emitir, pulsa **Usar destino** en Twitch o YouTube para aplicar el servidor oficial y la clave elegida. Esto reemplaza los datos manuales de esa plataforma. Revisa los destinos marcados antes de confirmar el directo. Al desconectar una cuenta se elimina su clave vinculada para las sesiones siguientes. Una emisión en curso continúa hasta pulsar **Detener**.
+
+### Configuración de aplicaciones
+
+Esta compilación no distribuye credenciales OAuth. El chat público de Twitch funciona sin registrar una aplicación. Para vincular cuentas, abre **Configuración de aplicaciones** y configura solo los servicios que te interesen.
+
+1. [Twitch](https://dev.twitch.tv/console/apps). Registra una aplicación pública e introduce su ID. Se usa el flujo de dispositivo con los permisos `chat:read` y `channel:read:stream_key`.
+2. [Google Cloud](https://console.cloud.google.com/apis/credentials). Habilita YouTube Data API v3, configura el consentimiento y crea un cliente OAuth de escritorio. Si la aplicación está en pruebas, añade tu cuenta de prueba. Arrastra el JSON descargado al panel abierto. El navegador vuelve al equipo mediante un puerto asignado por Windows.
+3. [Kick](https://kick.com/settings/developer). Registra una aplicación personal y usa **Copiar redirección** para pegar la URL exacta en el portal. Introduce el ID y el secreto en el panel. La redirección usa `http://localhost:38947/kick` automáticamente. Se solicita `channel:read`.
+
+Como alternativa, se admiten las variables de entorno `LIVEBYPASS_TWITCH_ID`, `LIVEBYPASS_GOOGLE_ID`, `LIVEBYPASS_GOOGLE_SECRET`, `LIVEBYPASS_KICK_ID` y `LIVEBYPASS_KICK_SECRET`. Los datos introducidos en el panel y los tokens permanecen en memoria. Guarda las credenciales fuera del repositorio. No compartas los secretos ni los archivos JSON.
+
 ## Chat unificado
+
+Durante un ensayo, una grabación o un directo, pulsa **Destacar** junto a un mensaje para mostrar plataforma, autor y hasta cuatro líneas de texto sobre el vídeo. El mensaje aparece en ambos lienzos y se mantiene al cambiar de escena. Pulsa **Quitar de pantalla** para ocultarlo o destaca otro para sustituirlo. También se retira al limpiar o desconectar el chat. El texto destacado pasa por un archivo temporal local que se elimina al cerrar la sesión normalmente.
 
 Para probar el panel sin cuentas, abre **Chat** y pulsa **Probar mensajes**. El ensayo también muestra mensajes simulados si no hay un conector activo.
 
-Para leer mensajes reales, usa [Social Stream Ninja](https://socialstream.ninja/docs/local-websocket-server-guide). Este programa externo captura los chats. Rust Studio consume un único flujo WebSocket y muestra plataforma, nombre y texto en orden de llegada.
+Para añadir otros chats, usa [Social Stream Ninja](https://socialstream.ninja/docs/local-websocket-server-guide). Cuando la lectura directa de Twitch o YouTube está activa, el panel descarta los mensajes que llegan a través de SSN para esa plataforma.
 
 1. Configura en SSApp las fuentes de chat de tus cuentas y comprueba que llegan mensajes en Social Stream Ninja.
-2. Activa **Enable Dock to use and publish via API server** y **Send chat messages to API server**. Para trabajar en local, activa también **Enable Local Server** y comprueba el puerto.
-3. En Rust Studio abre **Chat**. Selecciona **Local** y el puerto de SSApp (3003 por defecto), o **Servidor de SSN** si elegiste el servicio alojado. Esta segunda opción usa el servidor externo de Social Stream Ninja.
-4. Pega únicamente el ID de sesión de Social Stream Ninja y pulsa **Conectar chat**. No uses la clave RTMP. Comprueba el resultado con un mensaje real. El estado del conector indica la conexión WebSocket, sin confirmar el acceso a cada cuenta.
-5. Usa **Desconectar** para cerrar el chat y borrar el historial local. El chat puede permanecer conectado entre emisiones.
+2. Activa **Enable Dock to use and publish via API server**, **Send chat messages to API server** y **Enable Local Server**.
+3. En **Chat**, pega el ID de sesión de SSN y pulsa **Conectar SSN**. La opción local usa 3003 automáticamente. Solo abre **Opciones avanzadas de conexión** si cambiaste el puerto o usas el servidor externo.
+4. Pulsa **Desconectar SSN** para cerrar ese conector y mantener las cuentas directas.
 
 ## Primera transmisión
 
@@ -97,7 +136,7 @@ Para leer mensajes reales, usa [Social Stream Ninja](https://socialstream.ninja/
 3. Activa el audio del escritorio o elige un micrófono. Si ambos están desactivados, la emisión será silenciosa.
 4. Si quieres aparecer en pantalla, selecciona una cámara en la pestaña **Estudio**. Pulsa **Activar vista previa** para comprobar el encuadre.
 5. Usa **Grabar** y después **Detener**. El MP4 se guarda junto al ejecutable. Puedes hacer esta prueba sin clave.
-6. Introduce la clave de cada destino, pulsa **Revisar directo**, revisa los avisos, elige **Confirmar e iniciar directo** y comprueba la recepción en el panel de la plataforma. Pulsa **Detener** para finalizar.
+6. Introduce las claves que falten o usa los destinos vinculados. Pulsa **Revisar directo**, revisa los avisos, elige **Confirmar e iniciar directo** y comprueba la recepción en el panel de la plataforma. Pulsa **Detener** para finalizar.
 
 La captura usa el escritorio completo de forma predeterminada. Cierra ventanas privadas y desactiva las notificaciones antes de emitir. La clave se oculta en la interfaz y se pasa a FFmpeg como argumento del proceso. Evita compartir la línea de comandos mientras transmites.
 
@@ -112,7 +151,9 @@ cargo +stable-x86_64-pc-windows-gnu test --release --locked
 
 Ejecuta `pwsh -File .\test-window.ps1` para comprobar la captura sobre dos ventanas de color temporales y un ensayo local.
 
-Para incluir las pruebas de captura, grabación y envío a cuatro receptores RTMP locales, añade `-- --include-ignored` al comando de Cargo. Estas pruebas usan el escritorio, una salida de audio WASAPI, NVENC y los puertos locales 19485 a 19488. La cámara y el micrófono se simulan. No se transmite a cuentas externas.
+Para incluir las pruebas de captura, grabación y envío a cuatro receptores RTMP locales, añade `-- --include-ignored --test-threads=1` al comando de Cargo. Estas pruebas usan el escritorio, una salida de audio WASAPI, NVENC y los puertos locales 19485 a 19488. La cámara y el micrófono se simulan. La prueba de chat público se conecta a Twitch en modo lectura. No se transmite a cuentas externas.
+
+Para probar solo la copia simultánea y la recuperación de una grabación interrumpida, añade `recording:: -- --include-ignored`. Estas pruebas utilizan vídeo sintético, FFmpeg y receptores locales.
 
 ## Integración continua
 

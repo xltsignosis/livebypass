@@ -58,7 +58,15 @@ impl Studio {
         section(ui, "CÁMARA");
         self.camera_controls(ui);
         if self.camera != 0 {
-            let border = &mut self.deck.list[self.deck.active].border;
+            let scene = &mut self.deck.list[self.deck.active];
+            ui.horizontal_wrapped(|ui| {
+                use effects::Mask::*;
+                ui.selectable_value(&mut scene.mask, Rectangle, "Rectangular");
+                ui.selectable_value(&mut scene.mask, Rounded, "Redondeada");
+                ui.selectable_value(&mut scene.mask, Circle, "Circular");
+            });
+            ui.checkbox(&mut scene.shadow, "Sombra suave");
+            let border = &mut scene.border;
             ui.horizontal_wrapped(|ui| {
                 ui.label("Borde");
                 ui.add(egui::Slider::new(&mut border.pixels, 0..=16).suffix(" px"));
@@ -108,8 +116,28 @@ impl Studio {
             }
         });
         ui.checkbox(&mut self.full_preview,"Vista previa a resolución completa").on_hover_text("Usa 720p o 1080p incluso si el panel es pequeño. Desactívalo para ajustar el consumo al tamaño de la vista.");
+        ui.separator();
+        section(ui, "GRABACIÓN DEL DIRECTO");
+        self.backup_ui(ui);
         if self.routes.dual {
             ui.weak("Doble lienzo activo. Edita la cámara de cada formato en la vista previa.");
+        }
+    }
+    fn backup_ui(&mut self, ui: &mut egui::Ui) {
+        ui.checkbox(&mut self.record_live, "Guardar una copia MP4 del directo");
+        if self.record_live {
+            if self.routes.dual {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Guardar");
+                    ui.selectable_value(&mut self.record_portrait, false, "Horizontal");
+                    ui.selectable_value(&mut self.record_portrait, true, "Vertical");
+                });
+            }
+            let gb = (self.bitrate() + 128) as f32 * 3600. / 8_000_000.;
+            ui.weak(format!(
+                "Junto a RustStudio.exe · {gb:.1} GB/h aprox. · Misma calidad del directo"
+            ));
+            self.space.show(ui, Some(self.bitrate() + 128));
         }
     }
     fn summary(&self) -> String {
@@ -127,6 +155,7 @@ impl Studio {
     fn review_ui(&mut self, ui: &mut egui::Ui) -> bool {
         section(ui, "ANTES DE EMITIR");
         ui.label(self.summary());
+        self.backup_ui(ui);
         ui.label(if self.routes.dual {
             "Se enviarán ambos lienzos."
         } else if self.vertical {
@@ -182,11 +211,23 @@ impl Studio {
         let s = self.session.as_ref().unwrap();
         if s.rehearsal {
             ui.colored_label(GREEN, "Ensayo local · Sin publicar ni guardar");
-        } else if s.file.is_none() {
+        } else if s.live {
             ui.label(self.summary());
             let failed = self.routes.failed_names(s.failed.load(Ordering::Relaxed));
             if !failed.is_empty() {
                 ui.colored_label(Color32::LIGHT_RED, format!("Error de envío · {failed}"));
+            }
+        }
+        if let Some(name) = &s.file {
+            if s.copy_failed(self.routes.count()) {
+                ui.colored_label(Color32::LIGHT_RED, "Falló la copia MP4. Revisa el disco.");
+            } else {
+                ui.label(format!(
+                    "MP4 · {:.1} MB",
+                    s.recording_bytes as f64 / 1_000_000.
+                ))
+                .on_hover_text(name);
+                self.space.show(ui, s.live.then(|| self.bitrate() + 128));
             }
         }
         let fps = s.actual_fps.load(Ordering::Relaxed) as f32 / 10.;
@@ -222,9 +263,14 @@ impl Studio {
                 }),
         );
         ui.separator();
-        self.chat.ui(ui);
+        let highlight = self.session.as_mut().unwrap().highlight.as_mut();
+        if highlight.is_none() {
+            ui.weak("Destacados no disponibles. Revisa la carpeta temporal.");
+        }
+        self.chat.ui(ui, highlight, &mut self.routes, true);
     }
     fn begin(&mut self, mode: Mode, ctx: &egui::Context) {
+        self.hide_preview = false;
         self.review = false;
         self.monitor = None;
         self.want_preview = false;
@@ -384,8 +430,13 @@ impl Studio {
                     .id_salt(("section", self.tab))
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.tab {
-                        1 => self.routes.ui(ui),
-                        2 => self.chat.ui(ui),
+                        1 => {
+                            if ui.button("Vincular cuentas y chat").clicked() {
+                                self.tab = 2;
+                            }
+                            self.routes.ui(ui)
+                        }
+                        2 => self.chat.ui(ui, None, &mut self.routes, false),
                         3 => self.scenes_ui(ui),
                         _ => self.settings_ui(ui),
                     });

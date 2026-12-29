@@ -26,6 +26,8 @@
 *.pfx
 /secrets.*
 /settings.local.*
+client_secret*.json
+accounts.local.json
 
 # Editores y sistema
 /.idea/

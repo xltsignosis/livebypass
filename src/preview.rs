@@ -3,11 +3,17 @@ use std::{io::Read, sync::Mutex};
 pub type Picture = Arc<PreviewBuffer>;
 #[derive(Default)]
 pub struct PreviewBuffer {
+    paused: std::sync::atomic::AtomicBool,
     latest: Mutex<Option<egui::ColorImage>>,
     #[cfg(test)]
     pub frames: AtomicU64,
 }
 impl PreviewBuffer {
+    pub fn pause(&self, paused: bool) {
+        if self.paused.swap(paused, Ordering::AcqRel) != paused && paused {
+            self.latest.lock().unwrap().take();
+        }
+    }
     pub fn lock(
         &self,
     ) -> std::sync::LockResult<std::sync::MutexGuard<'_, Option<egui::ColorImage>>> {
@@ -65,8 +71,18 @@ pub fn read(child: &mut Child, layout: Layout, ctx: Option<egui::Context>) -> Pi
         let size = layout.size();
         let mut buf = vec![0; size[0] * size[1] * 3];
         while stream.read_exact(&mut buf).is_ok() {
+            // Keep draining stdout even while hidden so encoding cannot stall.
+            if dst.paused.load(Ordering::Acquire) {
+                continue;
+            }
             let frame = egui::ColorImage::from_rgb(size, &buf);
-            *dst.lock().unwrap() = Some(frame);
+            {
+                let mut latest = dst.lock().unwrap();
+                if dst.paused.load(Ordering::Acquire) {
+                    continue;
+                }
+                *latest = Some(frame);
+            }
             #[cfg(test)]
             dst.frames.fetch_add(1, Ordering::Relaxed);
             if let Some(ctx) = &ctx {
@@ -94,11 +110,7 @@ impl Studio {
         let layout = self.layout(monitor, dual);
         let size = format!("{}:{}", layout.width, layout.height);
         let mut graph = format!("[0:v]{},fps={fps}", self.filter(self.vertical));
-        let border = if monitor {
-            String::new()
-        } else {
-            self.deck.current().border.filter()
-        };
+        let caption = chat::Highlight::filter(c, fps);
         if self.camera > 0 {
             if self.camera == 1 {
                 c.args([
@@ -147,14 +159,17 @@ impl Studio {
             ] {
                 graph.push_str(&format!("[{name}_in]{}", self.filter(vertical)));
                 if self.camera > 0 {
-                    let (x, y, w, h) = position.pixels(vertical, self.hd);
-                    graph.push_str(&format!("[{name}_base];[{name}_camera]scale={w}:{h}:force_original_aspect_ratio=increase:force_divisible_by=2,crop={w}:{h},setsar=1{border}[{name}_cam];[{name}_base][{name}_cam]overlay={x}:{y}:eof_action=pass"));
+                    graph.push_str(&self.deck.current().compose(
+                        name,
+                        &format!("{name}_camera"),
+                        position.pixels(vertical, self.hd),
+                    ));
                 }
                 if render {
                     graph.push_str(&format!("[{name}_out];"));
                     continue;
                 }
-                graph.push_str(&format!(",split=2[{output}][{name}_small];[{name}_small]scale={dimensions}:flags=bicubic,setsar=1[{name}_preview];"));
+                graph.push_str(&format!(",{caption},split=2[{output}][{name}_small];[{name}_small]scale={dimensions}:flags=bicubic,setsar=1[{name}_preview];"));
             }
             if render {
                 graph.push_str("[tall_out]transpose=clock[rot];[wide_out][rot]hstack=inputs=2");
@@ -174,15 +189,15 @@ impl Studio {
             } else {
                 self.placement
             };
-            let (x, y, w, h) = position.pixels(self.vertical, self.hd);
-            let (w, h) = if monitor {
-                (layout.width as u32, layout.camera_height as u32)
+            if monitor {
+                let (w, h) = (layout.width, layout.camera_height);
+                graph.push_str(&format!("[base];[{idx}:v]setpts=PTS-STARTPTS,scale={w}:{h}:force_original_aspect_ratio=increase:force_divisible_by=2,crop={w}:{h},setsar=1[cam];[base]"));
             } else {
-                (w, h)
-            };
-            graph.push_str(&format!("[base];[{idx}:v]setpts=PTS-STARTPTS,scale={w}:{h}:force_original_aspect_ratio=increase:force_divisible_by=2,crop={w}:{h},setsar=1{border}[cam];[base]"));
-            if !monitor {
-                graph.push_str(&format!("[cam]overlay={x}:{y}:eof_action=pass"));
+                graph.push_str(&self.deck.current().compose(
+                    "single",
+                    &format!("{idx}:v"),
+                    position.pixels(self.vertical, self.hd),
+                ));
             }
         }
         if render {
@@ -206,7 +221,7 @@ impl Studio {
         }
         if !monitor {
             if !dual {
-                graph.push_str(",split=2[main][small];[small]null");
+                graph.push_str(&format!(",{caption},split=2[main][small];[small]null"));
             }
             // End the second output on WASAPI EOF too. The clock is entirely outside the picture.
             if self.desktop {
@@ -309,6 +324,11 @@ impl Studio {
         let busy=self.session.is_some();
         ui.horizontal_wrapped(|ui|{
         ui.heading("Vista previa");
+        if busy {
+            if ui.button(if self.hide_preview {"Mostrar vídeo"}else{"Ocultar vídeo"}).on_hover_text("Reduce el trabajo de la interfaz sin cambiar la salida.").clicked(){
+                self.hide_preview=!self.hide_preview;
+            }
+        }
         if !busy{
             ui.separator();
             ui.selectable_value(&mut self.vertical,false,"16:9  Horizontal");
@@ -351,6 +371,10 @@ impl Studio {
                         }
                     }
                 }
+                let hidden=(busy && self.hide_preview) || ctx.input(|i|i.viewport().minimized==Some(true));
+                if let Some(m)=self.monitor.as_mut(){
+                    if hidden || m.image.paused.load(Ordering::Acquire){m.started=Instant::now();}
+                }
                 if self
                     .monitor
                     .as_mut()
@@ -368,6 +392,12 @@ impl Studio {
                     .as_ref()
                     .map(|s| &s.image)
                     .or_else(|| self.monitor.as_ref().map(|m| &m.image));
+                if let Some(pic)=picture {pic.pause(hidden);}
+                if hidden {
+                    self.texture=None;
+                    ui.centered_and_justified(|ui|ui.weak("Vista previa oculta · La salida continúa"));
+                    return;
+                }
                 if let Some(pic) = picture {
                     // Also detect a failed capture when no frames arrive.
                     ctx.request_repaint_after(Duration::from_millis(500));
@@ -421,7 +451,7 @@ impl Studio {
                                 t.id(),
                                 egui::Rect::from_min_max(egui::pos2(0., cut), egui::pos2(1., 1.)),
                                 self.editing,
-                                self.deck.current().border,
+                                self.deck.current(),
                                 if self.vertical {if self.hd {1080.} else {720.}} else if self.hd {1920.} else {1280.},
                             );
                         }

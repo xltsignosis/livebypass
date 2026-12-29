@@ -295,10 +295,11 @@ impl Studio {
     pub fn program(&self, c: &mut Command, dual: bool) {
         let l = self.layout(false, dual);
         let (w, h) = (l.width, l.height);
+        let caption = chat::Highlight::filter(c, self.fps());
         let mut graph = if dual {
-            format!("[0:v]split=2[a][b];[a]crop=iw/2:ih:0:0,split=2[main][ws];[b]crop=iw/2:ih:iw/2:0,transpose=cclock,split=2[portrait][ts];[ws]scale={w}:{h},setsar=1[wp];[ts]scale={}:{h},setsar=1[tp];[wp][tp]hstack=inputs=2",l.extra)
+            format!("[0:v]split=2[a][b];[a]crop=iw/2:ih:0:0,{caption},split=2[main][ws];[b]crop=iw/2:ih:iw/2:0,transpose=cclock,{caption},split=2[portrait][ts];[ws]scale={w}:{h},setsar=1[wp];[ts]scale={}:{h},setsar=1[tp];[wp][tp]hstack=inputs=2",l.extra)
         } else {
-            format!("[0:v]split=2[main][s];[s]scale={w}:{h}:flags=bicubic")
+            format!("[0:v]{caption},split=2[main][s];[s]scale={w}:{h}:flags=bicubic")
         };
         if self.desktop {
             graph.push_str(&format!(
