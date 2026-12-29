@@ -10,7 +10,8 @@ LiveBypass es una aplicación de escritorio para Windows actualmente en fase de 
 - Salida a 720p o 1080p en horizontal o vertical, con recorte opcional.
 - Selección de 15, 24, 25, 30, 48, 50 o 60 FPS.
 - Codificación por CPU con x264 o por GPU con NVIDIA NVENC.
-- Audio del escritorio mediante WASAPI, micrófono y medidor de nivel.
+- Mezclador de escritorio, micrófono y vídeo con controles en directo, medidores independientes y filtro de voz.
+- Hasta ocho capas por escena entre el fondo y la cámara, con posición y tamaño propios para cada orientación.
 - Cámara con posición y tamaño ajustables en la vista previa. La vista previa sigue los FPS seleccionados para la salida. La fluidez de la webcam también depende de su frecuencia de captura.
 
 ## Compilar en Windows
@@ -59,6 +60,24 @@ En **Estudio → Cámara**, selecciona una cámara y elige **Rectangular**, **Re
 3. Revisa las escenas en **Estudio**. Vuelve a elegir la pantalla, ventana o juego que quieras capturar. Revisa la posición de la cámara y el recorte en ambos formatos. Pulsa **Guardar escenas en este equipo** para conservar la colección.
 
 La importación conserva nombres y orden, aproxima la posición de una cámara DirectShow y convierte color y texto estático en un cartel cuando no hay captura. Si el dispositivo no coincide, tendrás que elegirlo. No se importan audio, claves, destinos, filtros, grupos, escenas anidadas, navegadores ni archivos multimedia. Una escena sin fuentes compatibles se ofrece como cartel negro. La colección original de OBS queda intacta.
+
+## Fuentes por escena
+
+En **Escenas**, selecciona una escena y baja hasta **Fuentes de la escena**. Elige **Cartel** con el texto vacío si prefieres un fondo de color sin compartir el escritorio. Las capas se dibujan en el orden de la lista, desde el fondo hacia la cámara. El mensaje destacado se coloca encima.
+
+- **Imagen** acepta PNG, JPG, BMP y WebP. **Vídeo** admite MP4, MOV, MKV, WebM, AVI y M4V. Pulsa **Elegir archivo**, arrastra un archivo local o pega su ruta. Los archivos se ajustan al recuadro conservando sus proporciones.
+- **Texto** muestra una línea de hasta 100 caracteres con color personalizable. **Color** añade un rectángulo que puedes usar como fondo de un título.
+- **Web / ventana** captura una ventana de Windows. Abre la web en una ventana independiente del navegador y selecciónala. Se incluye la interfaz de esa ventana y todo lo que muestre después. No la minimices. Algunas aplicaciones con aceleración gráfica pueden aparecer negras. La URL y la ventana no se guardan y debes volver a seleccionarla al abrir el programa.
+
+Selecciona una capa para cambiar su nombre, visibilidad, orden, opacidad, posición y tamaño. Usa el selector de orientación en la vista previa para editar cada formato. Pulsa **Aplicar a la vista** y después **Guardar escenas en este equipo**. Se guardan las rutas locales, no los archivos. Prepara las capas antes del directo y cambia de escena durante la emisión.
+
+## Mezclador de audio
+
+En **Estudio → Audio**, activa el escritorio y selecciona el micrófono que quieras usar. En una fuente de vídeo puedes marcar **Incluir audio del vídeo**. Solo una pista de vídeo por escena puede aportar audio. Si cambias de escena se detiene la pista anterior y la nueva comienza desde el principio. Un vídeo con audio utiliza un proceso adicional de FFmpeg durante su reproducción. No hay retorno por los altavoces.
+
+En **Estudio** y durante el ensayo, la grabación o la emisión, ajusta cada canal del 0 al 200 %, siléncialo o pulsa **100 %** para recuperar el nivel original. **Filtro de voz** atenúa frecuencias graves y comprime picos del micrófono. Los medidores individuales y el de salida se activan al iniciar la sesión. Si la mezcla llega a rojo, baja los niveles para evitar distorsión.
+
+Los canales se combinan en estéreo a 48 kHz. El volumen y el silencio se mantienen al cambiar de escena durante la sesión. Los cambios afectan a todos los destinos y a la grabación. La captura de ventana no incluye sonido por separado. Para oír una web, utiliza el audio de escritorio.
 
 ## Nitidez de la imagen
 

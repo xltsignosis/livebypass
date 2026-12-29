@@ -1,7 +1,8 @@
 use super::*;
 use std::{io::Read, path::PathBuf};
 
-pub const FLAGS: &str = "+frag_keyframe+empty_moov+default_base_moof";
+// Write the initial timestamps after the AAC encoder delay is known.
+pub const FLAGS: &str = "+frag_keyframe+delay_moov+default_base_moof";
 
 #[derive(Default)]
 pub struct Space {

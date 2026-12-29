@@ -4,6 +4,7 @@ mod capture;
 mod chat;
 mod destinations;
 mod effects;
+mod layers;
 mod mixer;
 mod obs;
 mod placement;
@@ -141,6 +142,8 @@ impl Drop for Session {
 }
 #[derive(Default)]
 struct Studio {
+    selected_layer: usize,
+    mix: Arc<audio::Mix>,
     space: recording::Space,
     record_live: bool,
     record_portrait: bool,
@@ -206,7 +209,25 @@ impl Studio {
             format!("scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p")
         }
     }
+    fn channels(&self) -> [bool; 3] {
+        [
+            self.desktop,
+            self.mic != 0,
+            self.deck.list.iter().any(|s| s.audio_video().is_some()),
+        ]
+    }
+    fn mixed_audio(&self) -> bool {
+        self.channels().into_iter().any(|v| v)
+    }
+    fn scene_silent(&self) -> bool {
+        self.mix.silent([
+            self.desktop,
+            self.mic != 0,
+            self.deck.current().audio_video().is_some(),
+        ])
+    }
     fn start(&self, mode: Mode) -> Result<Session, &'static str> {
+        self.deck.current().validate_layers()?;
         let local = mode == Mode::Record;
         let rehearsal = mode == Mode::Rehearse;
         let dual = self.routes.dual && !local;
@@ -257,8 +278,8 @@ impl Studio {
         } else {
             self.capture_input(&mut c)?
         };
-        let desktop = if self.desktop {
-            let d = audio::Desktop::open()?;
+        let inputs = if self.mixed_audio() {
+            let d = audio::Inputs::open(self)?;
             c.args([
                 "-nostdin",
                 "-probesize",
@@ -268,9 +289,9 @@ impl Studio {
                 "-f",
                 "f32le",
                 "-ar",
-                &d.rate.to_string(),
+                "48000",
                 "-ac",
-                &d.channels.to_string(),
+                "2",
                 "-i",
                 "pipe:0",
             ]);
@@ -278,19 +299,8 @@ impl Studio {
         } else {
             None
         };
-        if self.mic == 0 {
-            if !self.desktop {
-                c.args(["-re", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo"]);
-            }
-        } else if cfg!(test) {
-            c.args(["-re", "-f", "lavfi", "-i", "sine=frequency=440"]);
-        } else {
-            c.args([
-                "-f",
-                "dshow",
-                "-i",
-                &format!("audio={}", self.mics[self.mic]),
-            ]);
+        if inputs.is_none() {
+            c.args(["-re", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]);
         }
         let rate = format!("{}k", self.bitrate());
         let highlight = chat::Highlight::open(&mut c).ok();
@@ -299,7 +309,7 @@ impl Studio {
         } else {
             self.video(&mut c, false, dual, false);
         }
-        if self.desktop {
+        if inputs.is_some() {
             c.arg("-shortest");
         }
         c.args(["-map", "[main]"]);
@@ -307,16 +317,7 @@ impl Studio {
             c.args(["-map", "[portrait]"]);
         }
         let meter = r"astats=metadata=1:reset=1:measure_perchannel=none:measure_overall=Peak_level,ametadata=print:key=lavfi.astats.Overall.Peak_level:file='pipe\:2':direct=1";
-        if self.desktop && self.mic != 0 {
-            c.args([
-                "-filter_complex",
-                &format!("[1:a][2:a]amix=inputs=2:duration=first,{meter}[mix]"),
-                "-map",
-                "[mix]",
-            ]);
-        } else {
-            c.args(["-map", "1:a", "-af", meter]);
-        }
+        c.args(["-map", "1:a", "-af", meter]);
         c.args(["-fps_mode", "cfr"]);
         if self.nvenc {
             c.args([
@@ -379,7 +380,7 @@ impl Studio {
             "-c:a",
             "aac",
             "-ar",
-            "44100",
+            "48000",
             "-ac",
             "2",
             "-b:a",
@@ -411,7 +412,7 @@ impl Studio {
         if let Some(m) = &mixer {
             let _ = m.client.send(child.id());
         }
-        let audio = desktop.map(|d| d.feed(child.stdin.take().unwrap()));
+        let audio = inputs.map(|d| d.feed(child.stdin.take().unwrap(), self));
         let image = preview::read(&mut child, self.layout(false, dual), self.repaint.clone());
         let out = child.stderr.take().unwrap();
         let frames = Arc::new(AtomicU64::new(0));
@@ -566,7 +567,7 @@ fn main() -> eframe::Result {
                 want_preview: demo,
                 editing: demo,
 
-                mics: devices("audio"),
+                mics: audio::microphones(),
                 cameras: devices("video"),
                 nvenc: true,
                 ..Default::default()

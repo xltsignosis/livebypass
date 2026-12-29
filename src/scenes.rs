@@ -41,6 +41,8 @@ impl Default for Countdown {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Scene {
+    #[serde(default)]
+    pub layers: Vec<layers::Layer>,
     pub name: String,
     pub card: bool,
     pub text: String,
@@ -65,6 +67,7 @@ pub struct Scene {
 impl Default for Scene {
     fn default() -> Self {
         Self {
+            layers: Vec::new(),
             name: "Principal".into(),
             card: false,
             text: "Enseguida vuelvo".into(),
@@ -241,6 +244,10 @@ impl Studio {
         if let Some(session) = &self.session {
             let Some(mixer) = &session.mixer else { return };
             let scene = self.deck.list[i].clone();
+            if let Err(e) = scene.validate_layers() {
+                self.message = e.into();
+                return;
+            }
             if !scene.card && scene.source.input().is_err() {
                 self.message = "La ventana de destino no está disponible.".into();
                 return;
@@ -252,6 +259,11 @@ impl Studio {
             if !mixer.request(scene, self.deck.effect, self.deck.ms) {
                 self.message = "Espera a que termine la transición.".into();
                 return;
+            }
+            if let Some(audio) = self.session.as_mut().and_then(|s| s.audio.as_mut()) {
+                audio
+                    .media
+                    .change(&self.mix, self.deck.list[i].audio_video());
             }
             let texture = self.texture.take();
             self.apply_scene(i);
@@ -442,6 +454,7 @@ impl Studio {
                 self.want_preview = false;
             }
         });
+        self.layers_ui(ui);
         self.import_ui(ui);
         if ui.button("Guardar escenas en este equipo").clicked() {
             self.store_scene();

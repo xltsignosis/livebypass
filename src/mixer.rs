@@ -48,6 +48,7 @@ impl Config {
         };
         app.deck.list[0] = scene;
         app.apply_scene(0);
+        app.deck.current().validate_layers()?;
         let mut c = ff();
         c.args([
             "-loglevel",
@@ -301,7 +302,7 @@ impl Studio {
         } else {
             format!("[0:v]{caption},split=2[main][s];[s]scale={w}:{h}:flags=bicubic")
         };
-        if self.desktop {
+        if self.mixed_audio() {
             graph.push_str(&format!(
                 "[view];[1:a]showwaves=s=16x16:r={}[clock];[view][clock]overlay=x=W:y=H:shortest=1",
                 self.fps()

@@ -88,6 +88,26 @@ impl Source {
             ((rect[3] as f64 * factor) as usize & !1).max(2),
         ))
     }
+    pub fn window_ui(&mut self, ui: &mut egui::Ui) {
+        egui::ComboBox::from_id_salt("layer_window")
+            .width(ui.available_width())
+            .truncate()
+            .selected_text(if self.hwnd == 0 {
+                "Seleccionar ventana"
+            } else {
+                self.name()
+            })
+            .show_ui(ui, |ui| {
+                for source in Self::list().into_iter().skip(1) {
+                    if ui
+                        .selectable_label(self.hwnd == source.hwnd, source.name())
+                        .clicked()
+                    {
+                        *self = source;
+                    }
+                }
+            });
+    }
     pub fn ui(&mut self, ui: &mut egui::Ui) -> bool {
         let mut changed = false;
         ui.horizontal(|ui| {
@@ -154,4 +174,19 @@ fn window_switch() {
     thread::sleep(Duration::from_secs(4));
     assert!(session.frames.load(Ordering::Relaxed) > 20);
     session.finish();
+    drop(session);
+    app.deck.list[0].card = true;
+    app.deck.list[0].test_window(app.source.clone());
+    let m = app.monitor().unwrap();
+    thread::sleep(Duration::from_secs(2));
+    let layer = m
+        .image
+        .lock()
+        .unwrap()
+        .as_ref()
+        .expect("No llegó la ventana superpuesta")[(480, 270)];
+    assert!(
+        layer.r() > 130 && layer.g() < 40,
+        "Capa de ventana {layer:?}"
+    );
 }

@@ -133,16 +133,23 @@ impl Studio {
                 ]);
             }
         }
+        let camera_index = if monitor || render { 1 } else { 2 };
+        let inputs = self.deck.current().layer_inputs(
+            c,
+            camera_index + usize::from(self.camera > 0),
+            dual,
+            fps,
+        );
+        if !dual {
+            graph.insert_str(0, &inputs);
+            self.deck
+                .current()
+                .overlay_layers(&mut graph, "single", self.vertical, self.hd);
+        }
         if dual {
-            graph = format!("[0:v]fps={fps},split=2[wide_in][tall_in];");
+            graph = format!("{inputs}[0:v]fps={fps},split=2[wide_in][tall_in];");
             if self.camera > 0 {
-                let idx = if render {
-                    1
-                } else if self.desktop && self.mic != 0 {
-                    3
-                } else {
-                    2
-                };
+                let idx = camera_index;
                 graph.push_str(&format!(
                     "[{idx}:v]setpts=PTS-STARTPTS,split=2[wide_camera][tall_camera];"
                 ));
@@ -158,6 +165,9 @@ impl Studio {
                 ),
             ] {
                 graph.push_str(&format!("[{name}_in]{}", self.filter(vertical)));
+                self.deck
+                    .current()
+                    .overlay_layers(&mut graph, name, vertical, self.hd);
                 if self.camera > 0 {
                     graph.push_str(&self.deck.current().compose(
                         name,
@@ -177,13 +187,7 @@ impl Studio {
                 graph.push_str("[wide_preview][tall_preview]hstack=inputs=2");
             }
         } else if self.camera > 0 {
-            let idx = if monitor || render {
-                1
-            } else if self.desktop && self.mic != 0 {
-                3
-            } else {
-                2
-            };
+            let idx = camera_index;
             let position = if self.vertical {
                 self.portrait_placement
             } else {
@@ -224,7 +228,7 @@ impl Studio {
                 graph.push_str(&format!(",{caption},split=2[main][small];[small]null"));
             }
             // End the second output on WASAPI EOF too. The clock is entirely outside the picture.
-            if self.desktop {
+            if self.mixed_audio() {
                 graph.push_str(&format!("[view];[1:a]showwaves=s=16x16:r={fps}[clock];[view][clock]overlay=x=W:y=H:shortest=1"));
             }
         }
@@ -254,6 +258,7 @@ impl Studio {
         ]);
     }
     pub fn monitor(&self) -> Result<Monitor, &'static str> {
+        self.deck.current().validate_layers()?;
         let mut c = ff();
         c.args(["-loglevel", "error", "-threads", "1"]);
         let capture = self.capture_input(&mut c)?;

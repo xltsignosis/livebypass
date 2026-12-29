@@ -91,11 +91,12 @@ impl Studio {
                 .on_hover_text("Actualizar micrófonos")
                 .clicked()
             {
-                self.mics = devices("audio");
+                self.mics = audio::microphones();
                 self.mic = 0;
             }
         });
         ui.separator();
+        self.mix.ui(ui, self.channels(), false);
         section(ui, "SALIDA DE VÍDEO");
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.hd, false, "720p");
@@ -163,18 +164,23 @@ impl Studio {
         } else {
             "Salida horizontal 16:9"
         });
-        let error = self.routes.url().err().or_else(|| {
-            if self.deck.current().card {
-                None
-            } else {
-                self.source.input().err()
-            }
-        });
+        let error = self
+            .routes
+            .url()
+            .err()
+            .or_else(|| self.deck.current().validate_layers().err())
+            .or_else(|| {
+                if self.deck.current().card {
+                    None
+                } else {
+                    self.source.input().err()
+                }
+            });
         if let Some(e) = error {
             ui.colored_label(Color32::LIGHT_RED, e);
         }
-        if !self.desktop && self.mic == 0 {
-            ui.colored_label(Color32::GOLD, "El directo saldrá sin audio.");
+        if self.scene_silent() {
+            ui.colored_label(Color32::GOLD, "La escena inicial saldrá sin audio.");
         }
         if self.camera == 1 {
             ui.colored_label(Color32::GOLD, "La cámara de prueba será visible.");
@@ -229,6 +235,11 @@ impl Studio {
                 .on_hover_text(name);
                 self.space.show(ui, s.live.then(|| self.bitrate() + 128));
             }
+        }
+        if self.mixed_audio() {
+            section(ui, "MEZCLADOR");
+            self.mix.ui(ui, self.channels(), true);
+            ui.weak("Salida general");
         }
         let fps = s.actual_fps.load(Ordering::Relaxed) as f32 / 10.;
         if fps > 0. {
@@ -384,7 +395,7 @@ impl Studio {
                             Color32::GOLD,
                             "La fuente parece negra. Revisa la ventana o cambia la captura.",
                         );
-                    } else if !busy && !self.desktop && self.mic == 0 {
+                    } else if !busy && self.scene_silent() {
                         ui.colored_label(Color32::GOLD, "Sin audio");
                     } else {
                         ui.label(if self.deck.current().card {
