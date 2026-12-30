@@ -173,6 +173,7 @@ impl Studio {
                         name,
                         &format!("{name}_camera"),
                         position.pixels(vertical, self.hd),
+                        render,
                     ));
                 }
                 if render {
@@ -201,6 +202,7 @@ impl Studio {
                     "single",
                     &format!("{idx}:v"),
                     position.pixels(self.vertical, self.hd),
+                    render,
                 ));
             }
         }

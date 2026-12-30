@@ -23,6 +23,7 @@ pub fn microphones() -> Vec<String> {
 }
 
 struct Strip {
+    callbacks: AtomicU32,
     volume: AtomicU32,
     mute: AtomicBool,
     peak: AtomicU32,
@@ -31,6 +32,7 @@ struct Strip {
 impl Default for Strip {
     fn default() -> Self {
         Self {
+            callbacks: AtomicU32::new(0),
             volume: 100.into(),
             mute: false.into(),
             peak: 0.into(),
@@ -177,9 +179,13 @@ impl Input {
         let q = self.queue.clone();
         let channels = cfg.channels as usize;
         let limit = self.rate / 5;
+        let monitor = mix.clone();
         device.build_input_stream(
             cfg,
             move |samples: &[T], _| {
+                monitor.strips[index]
+                    .callbacks
+                    .fetch_add(1, Ordering::Relaxed);
                 if let Ok(mut q) = q.try_lock() {
                     for frame in samples.chunks_exact(channels) {
                         let a = frame[0].to_sample::<f32>();
@@ -383,11 +389,21 @@ impl Inputs {
     pub fn feed(mut self, mut pipe: std::process::ChildStdin, app: &Studio) -> AudioHandle {
         let running = Arc::new(AtomicBool::new(true));
         let active = running.clone();
-        let streams = self
-            .channels
-            .iter_mut()
-            .filter_map(|c| c.as_mut()?._stream.take())
-            .collect();
+        let streams =
+            std::array::from_fn(|i| self.channels[i].as_mut().and_then(|c| c._stream.take()));
+        let (replace, replacements) = std::sync::mpsc::channel::<(usize, Reader)>();
+        let microphone = if app.mic != 0 && !cfg!(test) {
+            app.mics.get(app.mic).cloned()
+        } else {
+            None
+        };
+        let output = if app.desktop {
+            cpal::default_host()
+                .default_output_device()
+                .and_then(|d| d.name().ok())
+        } else {
+            None
+        };
         self.media
             .change(&self.mix, app.deck.current().audio_video());
         let mut inputs = self.channels.map(|channel| {
@@ -410,6 +426,14 @@ impl Inputs {
                 next += Duration::from_millis(20);
                 thread::sleep(next.saturating_duration_since(Instant::now()));
                 sum.fill([0.; 2]);
+                while let Ok((index, reader)) = replacements.try_recv() {
+                    inputs[index] = Some(reader);
+                    processor.gain[index] = 0.;
+                    if index == 1 {
+                        processor.high = [0.; 2];
+                        processor.previous = [0.; 2];
+                    }
+                }
                 for (index, ch) in inputs.iter_mut().enumerate() {
                     let Some(ch) = ch else { continue };
                     ch.read(&mut input);
@@ -435,16 +459,85 @@ impl Inputs {
             }
         });
         AudioHandle {
-            _streams: streams,
+            streams,
+            replace,
+            microphone,
+            output,
+            desktop: app.desktop,
+            checked: Instant::now(),
+            last_callbacks: 0,
             running,
             media: self.media,
         }
     }
 }
 pub struct AudioHandle {
-    _streams: Vec<cpal::Stream>,
+    streams: [Option<cpal::Stream>; 2],
+    replace: std::sync::mpsc::Sender<(usize, Reader)>,
+    microphone: Option<String>,
+    output: Option<String>,
+    desktop: bool,
+    checked: Instant,
+    last_callbacks: u32,
     running: Arc<AtomicBool>,
     pub media: Media,
+}
+impl AudioHandle {
+    // Keep the mixer clock and all other strips alive during device replacement.
+    pub fn recover(&mut self, mix: &Arc<Mix>) {
+        if self.checked.elapsed() < Duration::from_secs(4) {
+            return;
+        }
+        self.checked = Instant::now();
+        let host = cpal::default_host();
+        for index in 0..2 {
+            let strip = &mix.strips[index];
+            let device = if index == 0 {
+                if !self.desktop {
+                    continue;
+                }
+                let d = host.default_output_device();
+                let name = d.as_ref().and_then(|d| d.name().ok());
+                if self.streams[0].is_some()
+                    && d.is_some()
+                    && self.output == name
+                    && !strip.lost.load(Ordering::Acquire)
+                {
+                    continue;
+                }
+                self.output = name;
+                d
+            } else {
+                let Some(name) = self.microphone.as_ref() else {
+                    continue;
+                };
+                let now = strip.callbacks.load(Ordering::Relaxed);
+                let active = now != self.last_callbacks;
+                self.last_callbacks = now;
+                if self.streams[1].is_some() && active && !strip.lost.load(Ordering::Acquire) {
+                    continue;
+                }
+                host.input_devices()
+                    .ok()
+                    .and_then(|mut devices| devices.find(|d| d.name().as_ref().ok() == Some(name)))
+            };
+            self.streams[index] = None;
+            strip.lost.store(true, Ordering::Release);
+            let Some(device) = device else { continue };
+            if let Ok(mut input) = Input::open(device, index == 0, mix.clone()) {
+                self.streams[index] = input._stream.take();
+                let _ = self.replace.send((
+                    index,
+                    Reader {
+                        queue: input.queue,
+                        rate: input.rate,
+                        fraction: 0.,
+                    },
+                ));
+                strip.lost.store(false, Ordering::Release);
+            }
+        }
+    }
 }
 impl Drop for AudioHandle {
     fn drop(&mut self) {
@@ -455,6 +548,36 @@ impl Drop for AudioHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "WASAPI loopback device recovery"]
+    fn audio_recovery() {
+        let mut app = Studio {
+            desktop: true,
+            ..Default::default()
+        };
+        app.deck.list[0].card = true;
+        let mut s = app.start(Mode::Rehearse).unwrap();
+        let wait_for_video = |frames: &AtomicU64, before: u64| {
+            let start = Instant::now();
+            while frames.load(Ordering::Relaxed) <= before {
+                assert!(
+                    start.elapsed() < Duration::from_secs(8),
+                    "Vídeo detenido en {before}"
+                );
+                thread::sleep(Duration::from_millis(100));
+            }
+        };
+        wait_for_video(&s.frames, 0);
+        let handle = s.audio.as_mut().unwrap();
+        handle.streams[0] = None;
+        app.mix.strips[0].lost.store(true, Ordering::Release);
+        handle.checked = Instant::now() - Duration::from_secs(5);
+        handle.recover(&app.mix);
+        assert!(handle.streams[0].is_some());
+        assert!(!app.mix.strips[0].lost.load(Ordering::Acquire));
+        let before = s.frames.load(Ordering::Relaxed);
+        wait_for_video(&s.frames, before + 30);
+    }
     #[test]
     fn independent_gains_and_live_mute() {
         let mix = Mix::default();

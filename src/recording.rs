@@ -126,8 +126,10 @@ impl Session {
             .and_then(|p| p.metadata().ok())
             .map_or(0, |m| m.len());
     }
-    pub fn copy_failed(&self, count: usize) -> bool {
-        self.live && self.file.is_some() && self.failed.load(Ordering::Relaxed) & (1 << count) != 0
+    pub fn copy_failed(&self) -> bool {
+        self.live
+            && self.file.is_some()
+            && self.failed.load(Ordering::Relaxed) & (1 << (1 + usize::from(self.dual))) != 0
     }
 }
 

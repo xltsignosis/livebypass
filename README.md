@@ -4,7 +4,7 @@ LiveBypass es una aplicación de escritorio para Windows actualmente en fase de 
 
 ## Funciones
 
-- Transmisión por RTMP o RTMPS simultánea a un máximo de cuatro destinos con una codificación por formato de vídeo.
+- Transmisión por RTMP o RTMPS simultánea a un máximo de cuatro destinos con una codificación compartida por formato de vídeo a calidad normal.
 - Chat de solo lectura con los últimos 150 mensajes de las cuatro plataformas en un panel.
 - Grabación local en MP4 fragmentado con vídeo H.264 y audio AAC. Copia opcional del directo sin otra codificación.
 - Salida a 720p o 1080p en horizontal o vertical, con recorte opcional.
@@ -105,7 +105,15 @@ Durante una sesión, **Ocultar vídeo** libera la textura y evita convertir los 
 
 Marca las plataformas de destino y selecciona cada pestaña de **Configurar** para completar sus datos. Las casillas determinan dónde se emite. Las pestañas solo cambian el formulario. Las claves se mantienen en memoria durante la sesión y se borran al cerrar la aplicación.
 
-De forma predeterminada todos los destinos comparten imagen y audio. FFmpeg distribuye los paquetes mediante tee e intenta recuperar hasta tres veces los errores de conexión recuperables durante el multistream. El ancho de banda de subida aumenta con cada destino. A 720p y 30 FPS, cuatro destinos necesitan unos 12,5 Mbps de contenido más el tráfico de red. Verifica la recepción por separado en cada plataforma.
+Todos los destinos comparten el audio y, por defecto, la imagen. A 720p y 30 FPS, cuatro destinos necesitan unos 12,5 Mbps de subida más el tráfico de red. Verifica la recepción en cada plataforma.
+
+### Estabilidad del directo
+
+- Durante la emisión, pulsa **Pausar** y **Confirmar pausa** para desconectar un destino. Puedes configurar y **Activar** otro sin reiniciar la sesión. Para usar los dos formatos hay que iniciar el directo con doble lienzo. Si pausas todos los destinos, la sesión local continúa hasta pulsar **Detener**. La plataforma puede dar por finalizado un directo al desconectar.
+- Cada destino tiene una cola limitada y un proceso FFmpeg independiente que normalmente copia el vídeo y el audio ya codificados. Esto añade consumo de memoria por destino. Si falla una conexión, los reintentos esperan 1, 2, 4, 8 y después 10 segundos entre intentos. Una clave incorrecta requiere pausar y corregir la configuración.
+- **Bitrate adaptativo** está activo por defecto en la revisión previa. Si se llena la cola o el envío deja de avanzar durante cuatro segundos después de conectar, el objetivo de vídeo baja un 30 % hasta un mínimo de un tercio del original. Tras 90 segundos estables intenta subir un 20 % del valor inicial. Cada ajuste reconecta brevemente ese destino. Mientras esté reducido se recodifica con x264 y aumenta el uso de CPU.
+- El monitor suma la CPU y memoria residente de la aplicación y sus procesos FFmpeg, incluidas páginas compartidas. Los FPS, descartes del codificador, pérdidas de cola y tasas de salida describen el envío local. Pasa el cursor por el estado de un destino para ver reintentos y descartes.
+- Si se pierde la cámara, el programa intenta continuar con la escena sin cámara y busca el dispositivo por nombre. Si se pierde la captura, puede verse negro durante el reintento. El mezclador intenta recuperar el micrófono seleccionado por nombre y sigue la salida predeterminada del escritorio. Puede haber silencio en el canal afectado hasta que vuelva a estar disponible.
 
 ## Dos lienzos y una captura
 
@@ -170,7 +178,7 @@ cargo +stable-x86_64-pc-windows-gnu test --release --locked
 
 Ejecuta `pwsh -File .\test-window.ps1` para comprobar la captura sobre dos ventanas de color temporales y un ensayo local.
 
-Para incluir las pruebas de captura, grabación y envío a cuatro receptores RTMP locales, añade `-- --include-ignored --test-threads=1` al comando de Cargo. Estas pruebas usan el escritorio, una salida de audio WASAPI, NVENC y los puertos locales 19485 a 19488. La cámara y el micrófono se simulan. La prueba de chat público se conecta a Twitch en modo lectura. No se transmite a cuentas externas.
+Para incluir las pruebas de captura, grabación y envío a cuatro receptores RTMP locales, añade `-- --include-ignored --test-threads=1` al comando de Cargo. Estas pruebas usan el escritorio, una salida de audio WASAPI, NVENC y los puertos locales 19485 a 19488 y puertos locales dinámicos. La cámara y el micrófono se simulan. Para omitir el chat externo y las ventanas de prueba, añade `--skip public_chat --skip source::window_switch` después de `--`. La prueba de chat público se conecta a Twitch en modo lectura. No se transmite a cuentas externas.
 
 Para probar solo la copia simultánea y la recuperación de una grabación interrumpida, añade `recording:: -- --include-ignored`. Estas pruebas utilizan vídeo sintético, FFmpeg y receptores locales.
 

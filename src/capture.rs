@@ -28,6 +28,37 @@ extern "system" {
     ) -> i32;
 }
 static SERIAL: AtomicU64 = AtomicU64::new(0);
+pub fn encoded_pipe() -> Result<(File, String), &'static str> {
+    let name = format!(
+        "livebypass-out-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    );
+    let wide: Vec<u16> = format!(r"\\.\pipe\{name}")
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    // Duplex permits switching to blocking reads after we verify the local encoder PID.
+    let handle = unsafe {
+        CreateNamedPipeW(
+            wide.as_ptr(),
+            0x80003,
+            0x9,
+            1,
+            0,
+            524288,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle as isize == -1 {
+        return Err("No se pudo preparar la salida de vídeo.");
+    }
+    Ok((
+        unsafe { File::from_raw_handle(handle) },
+        format!("//./pipe/{name}"),
+    ))
+}
 pub struct Capture {
     child: Child,
     pub client: std::sync::mpsc::Sender<u32>,

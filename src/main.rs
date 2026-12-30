@@ -7,9 +7,11 @@ mod effects;
 mod layers;
 mod mixer;
 mod obs;
+mod performance;
 mod placement;
 mod preview;
 mod recording;
+mod relay;
 mod scenes;
 mod source;
 mod workspace;
@@ -98,6 +100,7 @@ fn endpoint(server: &str, key: &str) -> Option<String> {
     ))
 }
 struct Session {
+    relay: Option<relay::Relay>,
     live: bool,
     recording_bytes: u64,
     checked_file: Option<Instant>,
@@ -112,6 +115,7 @@ struct Session {
     level: Arc<AtomicU64>,
     frames: Arc<AtomicU64>,
     actual_fps: Arc<AtomicU64>,
+    dropped: Arc<AtomicU64>,
     failed: Arc<AtomicU64>,
     stop: Option<Instant>,
     file: Option<String>,
@@ -142,6 +146,8 @@ impl Drop for Session {
 }
 #[derive(Default)]
 struct Studio {
+    performance: performance::Performance,
+    fixed_rate: bool,
     selected_layer: usize,
     mix: Arc<audio::Mix>,
     space: recording::Space,
@@ -233,16 +239,21 @@ impl Studio {
         let dual = self.routes.dual && !local;
         let backup = mode == Mode::Live && self.record_live;
         let file = (local || backup).then(|| recording::name(backup));
+        let mut relay = if mode == Mode::Live {
+            Some(relay::Relay::new(self, file.as_deref())?)
+        } else {
+            None
+        };
         let dest = match mode {
             Mode::Record => recording::path(file.as_deref().unwrap())?
                 .to_string_lossy()
                 .into_owned(),
             Mode::Rehearse => "NUL".to_string(),
-            Mode::Live => self.routes.output(file.as_deref(), self.record_portrait)?,
+            Mode::Live => relay.as_ref().unwrap().output.clone(),
         };
         let mut c = ff();
         c.args([
-            if rehearsal { "-y" } else { "-n" },
+            if local { "-n" } else { "-y" },
             "-loglevel",
             "error",
             "-progress",
@@ -255,7 +266,10 @@ impl Studio {
             "-thread_queue_size",
             "2",
         ]);
-        let mixer = if self.deck.list.len() > 1 {
+        let mixer = if self.deck.list.len() > 1
+            || (self.camera > 1 && self.cameras.get(self.camera).is_some())
+            || self.source.hwnd != 0
+        {
             Some(mixer::Mixer::start(self, &mut c, dual)?)
         } else {
             None
@@ -348,21 +362,9 @@ impl Studio {
                 "zerolatency",
             ]);
         }
-        let multi = mode == Mode::Live && (self.routes.count() > 1 || backup);
-        if dual && rehearsal {
+        let multi = mode == Mode::Live;
+        if multi || dual && rehearsal {
             c.args(["-flags:v", "+global_header", "-flags:a", "+global_header"]);
-        }
-        if multi {
-            c.args([
-                "-flags:v",
-                "+global_header",
-                "-flags:a",
-                "+global_header",
-                "-use_fifo",
-                "1",
-                "-fifo_options",
-                "queue_size=90:drop_pkts_on_overflow=1:attempt_recovery=1:max_recovery_attempts=3:recovery_wait_time=3:restart_with_keyframe=1",
-            ]);
         }
         if local {
             c.args(["-movflags", recording::FLAGS, "-flush_packets", "1"]);
@@ -406,6 +408,9 @@ impl Studio {
             .stdin(Stdio::piped())
             .spawn()
             .map_err(|_| "No se pudo iniciar ffmpeg.exe. Debe estar junto al programa.")?;
+        if let Some(r) = &mut relay {
+            r.start(child.id(), &self.routes);
+        }
         if let Some(window) = &capture {
             let _ = window.client.send(child.id());
         }
@@ -419,10 +424,18 @@ impl Studio {
         let count = frames.clone();
         let actual_fps = Arc::new(AtomicU64::new(0));
         let measured = actual_fps.clone();
+        let dropped = Arc::new(AtomicU64::new(0));
+        let discarded = dropped.clone();
         let failed = Arc::new(AtomicU64::new(0));
         let failures = failed.clone();
         thread::spawn(move || {
             for line in BufReader::new(out).lines().map_while(Result::ok) {
+                if let Some(n) = line
+                    .strip_prefix("drop_frames=")
+                    .and_then(|s| s.trim().parse().ok())
+                {
+                    discarded.store(n, Ordering::Relaxed);
+                }
                 if multi && line.contains("failed") {
                     if let Some(i) = recording::failed_output(&line) {
                         failures.fetch_or(1 << i, Ordering::Relaxed);
@@ -449,6 +462,7 @@ impl Studio {
             }
         });
         Ok(Session {
+            relay,
             live: mode == Mode::Live,
             recording_bytes: 0,
             checked_file: None,
@@ -463,6 +477,7 @@ impl Studio {
             child,
             frames,
             actual_fps,
+            dropped,
             failed,
             stop: None,
             file,
@@ -475,6 +490,9 @@ impl eframe::App for Studio {
         let mut status = "En espera".to_owned();
         if let Some(s) = &mut self.session {
             s.check_file();
+            if let Some(audio) = &mut s.audio {
+                audio.recover(&self.mix);
+            }
             ctx.request_repaint_after(Duration::from_millis(500));
             let n = s.frames.load(Ordering::Relaxed);
             status = if let Some(t) = s.stop {
@@ -491,12 +509,9 @@ impl eframe::App for Studio {
                         "Ensayo local"
                     } else if !s.live {
                         "Grabando"
-                    } else if s.file.is_some()
-                        && s.failed.load(Ordering::Relaxed) & ((1 << self.routes.count()) - 1)
-                            == (1 << self.routes.count()) - 1
-                    {
+                    } else if s.relay.as_ref().is_some_and(|r| !r.online()) {
                         "Sin envío"
-                    } else if s.file.is_some() && !s.copy_failed(self.routes.count()) {
+                    } else if s.file.is_some() && !s.copy_failed() {
                         "Directo + MP4"
                     } else {
                         "Enviando"
@@ -508,7 +523,7 @@ impl eframe::App for Studio {
             if let Ok(Some(code)) = s.child.try_wait() {
                 self.message = if code.success() && n > 0 && s.stop.is_some() {
                     match &s.file {
-                        Some(_) if s.copy_failed(self.routes.count()) => "El directo terminó con un error en la copia local. Revisa el archivo.".into(),
+                        Some(_) if s.copy_failed() => "El directo terminó con un error en la copia local. Revisa el archivo.".into(),
                         Some(name) if recording::has_fragment(name) => format!("Guardado junto al programa como {name}"),
                         Some(_) => "No se pudo confirmar la grabación. Revisa el archivo y el espacio disponible.".into(),
                         None if s.rehearsal => {

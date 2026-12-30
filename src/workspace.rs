@@ -155,6 +155,9 @@ impl Studio {
     }
     fn review_ui(&mut self, ui: &mut egui::Ui) -> bool {
         section(ui, "ANTES DE EMITIR");
+        let mut adaptive = !self.fixed_rate;
+        ui.checkbox(&mut adaptive,"Bitrate adaptativo").on_hover_text("Reduce la calidad si se acumula vídeo pendiente. El ajuste reconecta solo la plataforma afectada.");
+        self.fixed_rate = !adaptive;
         ui.label(self.summary());
         self.backup_ui(ui);
         ui.label(if self.routes.dual {
@@ -213,19 +216,23 @@ impl Studio {
         if self.deck.list.len() > 1 {
             self.scenes_ui(ui);
             ui.separator();
+        } else if let Some(note) = self
+            .session
+            .as_ref()
+            .and_then(|s| s.mixer.as_ref())
+            .and_then(|m| m.status())
+        {
+            ui.colored_label(Color32::GOLD, note);
+        }
+        if let Some(relay) = self.session.as_mut().and_then(|s| s.relay.as_mut()) {
+            relay.ui(ui, &mut self.routes);
         }
         let s = self.session.as_ref().unwrap();
         if s.rehearsal {
             ui.colored_label(GREEN, "Ensayo local · Sin publicar ni guardar");
-        } else if s.live {
-            ui.label(self.summary());
-            let failed = self.routes.failed_names(s.failed.load(Ordering::Relaxed));
-            if !failed.is_empty() {
-                ui.colored_label(Color32::LIGHT_RED, format!("Error de envío · {failed}"));
-            }
         }
         if let Some(name) = &s.file {
-            if s.copy_failed(self.routes.count()) {
+            if s.copy_failed() {
                 ui.colored_label(Color32::LIGHT_RED, "Falló la copia MP4. Revisa el disco.");
             } else {
                 ui.label(format!(
@@ -241,6 +248,12 @@ impl Studio {
             self.mix.ui(ui, self.channels(), true);
             ui.weak("Salida general");
         }
+        section(ui, "RENDIMIENTO");
+        self.performance.ui(ui);
+        ui.weak(format!(
+            "Fotogramas descartados por FFmpeg · {}",
+            s.dropped.load(Ordering::Relaxed)
+        ));
         let fps = s.actual_fps.load(Ordering::Relaxed) as f32 / 10.;
         if fps > 0. {
             ui.colored_label(

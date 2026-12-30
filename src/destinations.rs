@@ -1,5 +1,6 @@
 use super::*;
 
+#[derive(Clone)]
 pub struct Destinations {
     linked: [bool; 4],
     enabled: [bool; 4],
@@ -23,6 +24,54 @@ impl Default for Destinations {
     }
 }
 impl Destinations {
+    pub fn active(&self, i: usize) -> bool {
+        self.enabled[i]
+    }
+    pub fn track(&self, i: usize) -> usize {
+        usize::from(self.dual && self.portrait[i])
+    }
+    pub fn standby_ui(&mut self, ui: &mut egui::Ui, i: usize) {
+        ui.push_id(("standby", i), |ui| {
+            ui.collapsing(format!("Configurar {}", SERVICES[i]), |ui| {
+                if self.linked[i] {
+                    ui.label("Destino vinculado · Servidor oficial");
+                } else {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.server[i])
+                            .password(true)
+                            .hint_text("Servidor RTMP o RTMPS"),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.key[i])
+                            .password(true)
+                            .hint_text("Clave de emisión"),
+                    );
+                }
+                if self.dual {
+                    ui.checkbox(&mut self.portrait[i], "Usar lienzo vertical");
+                }
+            });
+        });
+    }
+    pub fn address(&self, i: usize) -> Result<String, &'static str> {
+        let mut only = self.clone();
+        only.dual = false;
+        only.enabled = [false; 4];
+        only.enabled[i] = true;
+        only.url()
+    }
+    pub fn toggle(&mut self, i: usize, on: bool) -> Result<(), &'static str> {
+        if on {
+            let address = self.address(i)?;
+            for j in 0..4 {
+                if j != i && self.enabled[j] && self.address(j)? == address {
+                    return Err("Hay destinos duplicados.");
+                }
+            }
+        }
+        self.enabled[i] = on;
+        Ok(())
+    }
     pub fn linked(&self, i: usize) -> bool {
         self.linked[i]
     }
@@ -45,6 +94,7 @@ impl Destinations {
     pub fn count(&self) -> usize {
         self.enabled.iter().filter(|b| **b).count()
     }
+    #[cfg(test)]
     pub fn failed_names(&self, mask: u64) -> String {
         SERVICES
             .iter()

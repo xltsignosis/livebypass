@@ -6,6 +6,9 @@ use std::{
 };
 type Request = (Scene, Effect, u64);
 pub struct Mixer {
+    worker: Option<thread::JoinHandle<()>>,
+    #[cfg(test)]
+    interrupt: Arc<AtomicBool>,
     pub client: mpsc::Sender<u32>,
     tx: mpsc::SyncSender<Request>,
     active: Arc<AtomicBool>,
@@ -14,6 +17,10 @@ pub struct Mixer {
 impl Drop for Mixer {
     fn drop(&mut self) {
         self.active.store(false, Ordering::Release);
+        // Session closes the encoder first, releasing any pending pipe write.
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 #[derive(Clone)]
@@ -117,7 +124,8 @@ impl Mixer {
         match self.state.load(Ordering::Acquire) {
             1 => Some("Preparando escena…"),
             2 => Some("Transición en curso"),
-            3 => Some("Fuente perdida · Salida en negro. Elige otra escena."),
+            3 => Some("Fuente perdida · Salida en negro. Reintentando…"),
+            4 => Some("Sin cámara · Buscando el dispositivo original…"),
             _ => None,
         }
     }
@@ -125,7 +133,7 @@ impl Mixer {
         if self
             .state
             .try_update(Ordering::AcqRel, Ordering::Acquire, |s| {
-                if s == 0 || s == 3 {
+                if s == 0 || s == 3 || s == 4 {
                     Some(1)
                 } else {
                     None
@@ -157,6 +165,7 @@ impl Mixer {
         };
         let initial = app.snapshot();
         let mut camera = initial.camera.clone();
+        let mut desired = initial.clone();
         let mut renderer = Some(cfg.open(initial)?);
         let fps = app.fps();
         let (mut pipe, client, expected) = capture::pipe_input(c, w, h, fps)?;
@@ -165,7 +174,11 @@ impl Mixer {
         let running = active.clone();
         let state = Arc::new(AtomicU64::new(1));
         let status = state.clone();
-        thread::spawn(move || {
+        #[cfg(test)]
+        let interrupt = Arc::new(AtomicBool::new(false));
+        #[cfg(test)]
+        let simulate_loss = interrupt.clone();
+        let worker = thread::spawn(move || {
             if !capture::connect(&pipe, expected, &running) {
                 return;
             }
@@ -183,8 +196,20 @@ impl Mixer {
             let mut opened = Instant::now();
             let mut outgoing: Option<Renderer> = None;
             let mut opening: Option<thread::JoinHandle<Option<Renderer>>> = None;
+            let mut retry = None;
+            let mut without_camera = false;
+            let mut last_frame = Instant::now();
+            let mut probe: Option<thread::JoinHandle<Vec<String>>> = None;
             while running.load(Ordering::Acquire) {
+                #[cfg(test)]
+                if simulate_loss.swap(false, Ordering::AcqRel) {
+                    renderer = None;
+                }
                 if let Ok((scene, fx, ms)) = rx.try_recv() {
+                    desired = scene.clone();
+                    retry = None;
+                    without_camera = false;
+                    probe = None;
                     // Only overlap two captures during a transition. A physical camera may be exclusive.
                     let exclusive = !camera.is_empty()
                         && camera == scene.camera
@@ -207,6 +232,37 @@ impl Mixer {
                     length = (ms * fps / 1000).max(1);
                     step = 0;
                 }
+                if retry.is_some_and(|t| Instant::now() >= t) && opening.is_none() {
+                    retry = None;
+                    if without_camera && renderer.is_some() {
+                        probe = Some(thread::spawn(|| devices("video")));
+                    } else {
+                        let mut scene = desired.clone();
+                        if without_camera {
+                            scene.camera.clear();
+                        }
+                        let config = cfg.clone();
+                        opening = Some(thread::spawn(move || config.open(scene).ok()));
+                        opened = Instant::now();
+                        waiting = true;
+                        effect = Effect::Cut;
+                    }
+                }
+                if probe.as_ref().is_some_and(|t| t.is_finished()) {
+                    let names = probe.take().unwrap().join().unwrap_or_default();
+                    if names.contains(&desired.camera) && without_camera && opening.is_none() {
+                        let config = cfg.clone();
+                        let scene = desired.clone();
+                        outgoing = renderer.take();
+                        without_camera = false;
+                        opening = Some(thread::spawn(move || config.open(scene).ok()));
+                        opened = Instant::now();
+                        waiting = true;
+                        effect = Effect::Cut;
+                    } else {
+                        retry = Some(Instant::now() + Duration::from_secs(5));
+                    }
+                }
                 if opening.as_ref().is_some_and(|t| t.is_finished()) {
                     renderer = opening.take().unwrap().join().ok().flatten();
                 }
@@ -220,24 +276,38 @@ impl Mixer {
                         *r.spare.lock().unwrap() = Some(old);
                     }
                 }
-                let failed = opening.is_none()
-                    && renderer
-                        .as_mut()
-                        .is_none_or(|r| matches!(r.child.try_wait(), Ok(Some(_))))
-                    || (waiting && opened.elapsed() > Duration::from_secs(6));
+                let failed = retry.is_none()
+                    && probe.is_none()
+                    && (opening.is_none()
+                        && renderer
+                            .as_mut()
+                            .is_none_or(|r| matches!(r.child.try_wait(), Ok(Some(_))))
+                        || (waiting && opened.elapsed() > Duration::from_secs(6))
+                        || (!waiting && last_frame.elapsed() > Duration::from_secs(5)));
                 if failed {
-                    if status.load(Ordering::Acquire) != 3 {
+                    let fallback = !without_camera && !desired.camera.is_empty();
+                    if fallback && outgoing.is_some() && status.load(Ordering::Acquire) == 4 {
+                        renderer = outgoing.take();
+                        without_camera = true;
+                        retry = Some(Instant::now() + Duration::from_secs(5));
+                    } else {
                         current.copy_from_slice(&black);
                         renderer = None;
                         outgoing = None;
-                        opening = None;
-                        waiting = false;
-                        step = 0;
+                        without_camera = !desired.camera.is_empty();
+                        retry = Some(
+                            Instant::now()
+                                + Duration::from_millis(if fallback { 100 } else { 3000 }),
+                        );
                         status.store(3, Ordering::Release);
                     }
+                    opening = None;
+                    waiting = false;
+                    step = 0;
                 } else if let Some(r) = &renderer {
                     let frame = r.latest.lock().unwrap().take();
                     if let Some(mut next) = frame {
+                        last_frame = Instant::now();
                         if waiting {
                             if effect != Effect::Cut {
                                 previous.clone_from(&current);
@@ -246,7 +316,12 @@ impl Mixer {
                                 status.store(2, Ordering::Release);
                             } else {
                                 outgoing = None;
-                                status.store(0, Ordering::Release);
+                                if without_camera {
+                                    retry = Some(Instant::now() + Duration::from_secs(4));
+                                    status.store(4, Ordering::Release);
+                                } else {
+                                    status.store(0, Ordering::Release);
+                                }
                             }
                             waiting = false;
                         }
@@ -285,6 +360,9 @@ impl Mixer {
             }
         });
         Ok(Self {
+            worker: Some(worker),
+            #[cfg(test)]
+            interrupt,
             client,
             tx,
             active,
@@ -311,6 +389,38 @@ impl Studio {
         graph.push_str(",format=rgb24[preview]");
         c.args(["-filter_complex_threads", "2", "-filter_complex", &graph]);
     }
+}
+#[test]
+#[ignore = "Synthetic camera recovery with bundled FFmpeg"]
+fn camera_recovery() {
+    let mut app = Studio {
+        camera: 1,
+        cameras: vec![
+            "Sin cámara".into(),
+            "Cámara de prueba · patrón de color".into(),
+        ],
+        ..Default::default()
+    };
+    app.deck.list[0].card = true;
+    app.deck.list.push(app.deck.current().clone());
+    let mut s = app.start(Mode::Rehearse).unwrap();
+    let mixer = s.mixer.as_ref().unwrap();
+    let wait = |state| {
+        for _ in 0..150 {
+            if mixer.state.load(Ordering::Acquire) == state {
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        panic!("Estado esperado {state}, actual {:?}", mixer.status());
+    };
+    wait(0);
+    mixer.interrupt.store(true, Ordering::Release);
+    wait(4);
+    let before = s.frames.load(Ordering::Relaxed);
+    wait(0);
+    assert!(s.frames.load(Ordering::Relaxed) > before + 30);
+    assert!(s.child.try_wait().unwrap().is_none());
 }
 #[test]
 fn transitions() {

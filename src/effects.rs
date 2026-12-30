@@ -22,7 +22,18 @@ impl Mask {
 impl Scene {
     // Only the camera changes per frame. FFmpeg holds the single-frame masks
     // and shadow for the lifetime of each renderer.
-    pub fn compose(&self, name: &str, input: &str, (x, y, w, h): (u32, u32, u32, u32)) -> String {
+    pub fn compose(
+        &self,
+        name: &str,
+        input: &str,
+        (x, y, w, h): (u32, u32, u32, u32),
+        recover: bool,
+    ) -> String {
+        let eof = if recover {
+            "shortest=1"
+        } else {
+            "eof_action=pass"
+        };
         let (x, w) = if self.mask == Mask::Circle {
             (x + (w - h) / 4 * 2, h)
         } else {
@@ -31,7 +42,7 @@ impl Scene {
         let mut graph=format!("[{name}_base];[{input}]setpts=PTS-STARTPTS,scale={w}:{h}:force_original_aspect_ratio=increase:force_divisible_by=2,crop={w}:{h},setsar=1");
         if self.mask == Mask::Rectangle && !self.shadow {
             graph.push_str(&format!(
-                "{}[{name}_cam];[{name}_base][{name}_cam]overlay={x}:{y}:eof_action=pass",
+                "{}[{name}_cam];[{name}_base][{name}_cam]overlay={x}:{y}:{eof}",
                 self.border.filter()
             ));
             return graph;
@@ -66,9 +77,7 @@ impl Scene {
             let [r, g, b] = self.border.color;
             layer("rim", format!("0x{r:02x}{g:02x}{b:02x}"), 255, false);
         }
-        graph.push_str(&format!(
-            "[{base}][{name}_cam]overlay={x}:{y}:eof_action=pass"
-        ));
+        graph.push_str(&format!("[{base}][{name}_cam]overlay={x}:{y}:{eof}"));
         graph
     }
 }
