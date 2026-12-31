@@ -37,13 +37,21 @@ En **Estudio** se eligen la fuente, la cámara, el audio y la calidad. **Destino
 
 **Revisar directo** muestra los destinos, el formato y la subida estimada. Comprueba que estén completos los datos de emisión y que la ventana seleccionada siga disponible. Avisa cuando el audio está desactivado, hay una cámara de prueba o la imagen de la fuente parece negra durante dos segundos. Es una comprobación local, sin validar las claves con las plataformas. Solo **Confirmar e iniciar directo** comienza el envío.
 
+### Protección del directo
+
+Al pulsar **Detener**, cerrar la ventana o usar Alt + F4 durante una emisión o grabación, confirma **Finalizar** o **Finalizar y salir**. Pulsa **Continuar sesión** o Esc para cancelar. El ensayo termina sin confirmación. Un cierre forzado del proceso queda fuera de esta protección.
+
+**Diagnóstico** en la barra inferior muestra los últimos 150 eventos en memoria, con el tiempo desde la apertura de Rust Studio. Incluye fallos del codificador, cambios de fuente, pérdidas de audio y reintentos por destino. Los mensajes de FFmpeg se clasifican con descripciones fijas para evitar registrar claves, rutas o servidores. Algunos servicios rechazan conexiones sin indicar el motivo. Revisa también el panel de la plataforma.
+
+**Atajos** en la barra inferior permite activar combinaciones globales de Windows para las escenas 1 a 9 y el silencio del micrófono. Están desactivadas inicialmente. Los valores sugeridos son Ctrl + Alt + 1 a 9 y Ctrl + Alt + M. Elige los modificadores compartidos y una letra o número por acción. **Sin tecla** deshabilita una acción. Pulsa **Aplicar y guardar** y cambia las combinaciones que aparezcan como **Ocupado**. Se guardan en `%LOCALAPPDATA%\LiveBypass\atajos.json`. Mientras estén activas funcionan incluso en otras aplicaciones.
+
 ## Escenas y transiciones
 
 1. Abre **Escenas** antes de ensayar, grabar o emitir. **+ Escena** crea un cartel de pausa. **Duplicar** copia la configuración actual. Puedes preparar hasta nueve escenas.
 2. Cambia el nombre y elige **Captura** o **Cartel**. Para el cartel, escribe un texto breve, selecciona un color y pulsa **Actualizar vista del cartel**. En **Estudio** elige una fuente y ajusta la cámara para cada orientación. La selección del micrófono y del audio del sistema es común a todas las escenas.
 3. Pulsa **Guardar escenas en este equipo** para conservar la colección en `%LOCALAPPDATA%\LiveBypass\escenas.json`. Se cargará al iniciar. Las ventanas requieren volver a seleccionarlas. El archivo no incluye las claves de emisión.
 4. Con dos o más escenas, pulsa **Ensayar** y cambia de escena con los botones del panel o con **Ctrl + 1** a **Ctrl + 9** mientras Rust Studio tenga el foco y no estés escribiendo. Lo mismo funciona durante una grabación o un directo. Puedes elegir **Corte**, **Fundido** o **Paso a negro** y ajustar la duración de los fundidos entre 150 y 1500 ms.
-5. La escena de pausa mantiene el audio. El mezclador prepara la nueva imagen sin reiniciar la salida. Si ambas escenas usan la misma cámara física, puede mantenerse el último fotograma mientras se vuelve a abrir la cámara. Si la fuente falla, la salida pasa a negro y puedes elegir otra escena.
+5. La escena de pausa mantiene el audio. El mezclador prepara la nueva imagen sin reiniciar la salida. Si ambas escenas usan la misma cámara física, puede mantenerse el último fotograma mientras se vuelve a abrir la cámara. Si se interrumpe la captura durante el directo, el mezclador muestra **Volvemos pronto** en ambos formatos mientras intenta recuperar la imagen. Puedes elegir otra escena. El audio sigue activo. Una ventana que sigue enviando fotogramas negros puede no activar esta protección.
 
 Para abrir el panel con una escena de pausa adicional cuando solo hay una escena, ejecuta `.\Studio\RustStudio.exe --escenas`.
 
@@ -77,7 +85,13 @@ En **Estudio → Audio**, activa el escritorio y selecciona el micrófono que qu
 
 En **Estudio** y durante el ensayo, la grabación o la emisión, ajusta cada canal del 0 al 200 %, siléncialo o pulsa **100 %** para recuperar el nivel original. **Filtro de voz** atenúa frecuencias graves y comprime picos del micrófono. Los medidores individuales y el de salida se activan al iniciar la sesión. Si la mezcla llega a rojo, baja los niveles para evitar distorsión.
 
-Los canales se combinan en estéreo a 48 kHz. El volumen y el silencio se mantienen al cambiar de escena durante la sesión. Los cambios afectan a todos los destinos y a la grabación. La captura de ventana no incluye sonido por separado. Para oír una web, utiliza el audio de escritorio.
+Los canales se combinan en estéreo a 48 kHz. El volumen y el silencio se mantienen al cambiar de escena durante la sesión. Los cambios afectan a todos los destinos y a la grabación. La selección de imagen y la de sonido son independientes.
+
+### Audio por aplicación
+
+En **Estudio → Audio → Añadir audio de aplicación**, elige hasta tres ventanas visibles antes de iniciar la sesión. El mezclador crea un canal independiente por proceso con volumen, medidor y silencio. WASAPI incluye los procesos hijos, por lo que un navegador puede mezclar varias pestañas. Comprueba el resultado en **Ensayar**.
+
+Al elegir la primera aplicación se desactiva el escritorio para evitar audio duplicado. Si una aplicación termina, su canal queda en silencio. Vuelve a seleccionarla antes de la próxima sesión. Para recuperar la mezcla general, quita todas las aplicaciones y activa manualmente **Audio del escritorio**. Se requiere compatibilidad de Windows con captura WASAPI por proceso. Si el sistema rechaza la captura, se cancela el inicio de la sesión.
 
 ## Nitidez de la imagen
 
@@ -113,7 +127,7 @@ Todos los destinos comparten el audio y, por defecto, la imagen. A 720p y 30 FPS
 - Cada destino tiene una cola limitada y un proceso FFmpeg independiente que normalmente copia el vídeo y el audio ya codificados. Esto añade consumo de memoria por destino. Si falla una conexión, los reintentos esperan 1, 2, 4, 8 y después 10 segundos entre intentos. Una clave incorrecta requiere pausar y corregir la configuración.
 - **Bitrate adaptativo** está activo por defecto en la revisión previa. Si se llena la cola o el envío deja de avanzar durante cuatro segundos después de conectar, el objetivo de vídeo baja un 30 % hasta un mínimo de un tercio del original. Tras 90 segundos estables intenta subir un 20 % del valor inicial. Cada ajuste reconecta brevemente ese destino. Mientras esté reducido se recodifica con x264 y aumenta el uso de CPU.
 - El monitor suma la CPU y memoria residente de la aplicación y sus procesos FFmpeg, incluidas páginas compartidas. Los FPS, descartes del codificador, pérdidas de cola y tasas de salida describen el envío local. Pasa el cursor por el estado de un destino para ver reintentos y descartes.
-- Si se pierde la cámara, el programa intenta continuar con la escena sin cámara y busca el dispositivo por nombre. Si se pierde la captura, puede verse negro durante el reintento. El mezclador intenta recuperar el micrófono seleccionado por nombre y sigue la salida predeterminada del escritorio. Puede haber silencio en el canal afectado hasta que vuelva a estar disponible.
+- Si se pierde la cámara, el programa intenta continuar con la escena sin cámara y busca el dispositivo por nombre. Durante un directo, el cartel de emergencia se genera en memoria aunque el proceso de captura termine. Esto requiere un proceso de composición adicional en directos de una sola fuente. El mezclador intenta recuperar el micrófono seleccionado por nombre y sigue la salida predeterminada del escritorio. Puede haber silencio en el canal afectado hasta que vuelva a estar disponible.
 
 ## Dos lienzos y una captura
 
@@ -160,7 +174,7 @@ Para añadir otros chats, usa [Social Stream Ninja](https://socialstream.ninja/d
 
 1. Abre Rust Studio y marca las plataformas en **Destinos**. YouTube y Twitch tienen un servidor preconfigurado. Para TikTok y Kick, pega la URL de emisión que proporciona tu cuenta.
 2. Elige resolución, orientación y FPS. Puedes empezar con 720p a 30 FPS. Selecciona CPU si tu equipo no admite NVENC.
-3. Activa el audio del escritorio o elige un micrófono. Si ambos están desactivados, la emisión será silenciosa.
+3. Elige audio del escritorio o de aplicaciones y activa el micrófono si lo necesitas. Revisa los medidores en el ensayo.
 4. Si quieres aparecer en pantalla, selecciona una cámara en la pestaña **Estudio**. Pulsa **Activar vista previa** para comprobar el encuadre.
 5. Usa **Grabar** y después **Detener**. El MP4 se guarda junto al ejecutable. Puedes hacer esta prueba sin clave.
 6. Introduce las claves que falten o usa los destinos vinculados. Pulsa **Revisar directo**, revisa los avisos, elige **Confirmar e iniciar directo** y comprueba la recepción en el panel de la plataforma. Pulsa **Detener** para finalizar.
@@ -178,7 +192,7 @@ cargo +stable-x86_64-pc-windows-gnu test --release --locked
 
 Ejecuta `pwsh -File .\test-window.ps1` para comprobar la captura sobre dos ventanas de color temporales y un ensayo local.
 
-Para incluir las pruebas de captura, grabación y envío a cuatro receptores RTMP locales, añade `-- --include-ignored --test-threads=1` al comando de Cargo. Estas pruebas usan el escritorio, una salida de audio WASAPI, NVENC y los puertos locales 19485 a 19488 y puertos locales dinámicos. La cámara y el micrófono se simulan. Para omitir el chat externo y las ventanas de prueba, añade `--skip public_chat --skip source::window_switch` después de `--`. La prueba de chat público se conecta a Twitch en modo lectura. No se transmite a cuentas externas.
+Para incluir las pruebas de captura, grabación y envío a cuatro receptores RTMP locales, añade `-- --include-ignored --test-threads=1` al comando de Cargo. Estas pruebas usan el escritorio, una salida de audio WASAPI, captura por proceso, registro temporal de un atajo de Windows, NVENC y los puertos locales 19485 a 19488 y puertos locales dinámicos. La cámara y el micrófono se simulan. Para omitir el chat externo y las ventanas de prueba, añade `--skip public_chat --skip source::window_switch` después de `--`. La prueba de chat público se conecta a Twitch en modo lectura. No se transmite a cuentas externas.
 
 Para probar solo la copia simultánea y la recuperación de una grabación interrumpida, añade `recording:: -- --include-ignored`. Estas pruebas utilizan vídeo sintético, FFmpeg y receptores locales.
 

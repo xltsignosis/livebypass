@@ -3,7 +3,9 @@ mod audio;
 mod capture;
 mod chat;
 mod destinations;
+mod diagnostics;
 mod effects;
+mod hotkeys;
 mod layers;
 mod mixer;
 mod obs;
@@ -146,6 +148,13 @@ impl Drop for Session {
 }
 #[derive(Default)]
 struct Studio {
+    log: diagnostics::Log,
+    watch: diagnostics::Watch,
+    show_log: bool,
+    hotkeys: hotkeys::Hotkeys,
+    confirm_stop: Option<bool>,
+    exit_after_stop: bool,
+    apps: [Option<source::Source>; 3],
     performance: performance::Performance,
     fixed_rate: bool,
     selected_layer: usize,
@@ -215,22 +224,23 @@ impl Studio {
             format!("scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p")
         }
     }
-    fn channels(&self) -> [bool; 3] {
+    fn channels(&self) -> [bool; 6] {
         [
             self.desktop,
             self.mic != 0,
             self.deck.list.iter().any(|s| s.audio_video().is_some()),
+            self.apps[0].is_some(),
+            self.apps[1].is_some(),
+            self.apps[2].is_some(),
         ]
     }
     fn mixed_audio(&self) -> bool {
         self.channels().into_iter().any(|v| v)
     }
     fn scene_silent(&self) -> bool {
-        self.mix.silent([
-            self.desktop,
-            self.mic != 0,
-            self.deck.current().audio_video().is_some(),
-        ])
+        let mut channels = self.channels();
+        channels[2] = self.deck.current().audio_video().is_some();
+        self.mix.silent(channels)
     }
     fn start(&self, mode: Mode) -> Result<Session, &'static str> {
         self.deck.current().validate_layers()?;
@@ -266,7 +276,8 @@ impl Studio {
             "-thread_queue_size",
             "2",
         ]);
-        let mixer = if self.deck.list.len() > 1
+        let mixer = if mode == Mode::Live
+            || self.deck.list.len() > 1
             || (self.camera > 1 && self.cameras.get(self.camera).is_some())
             || self.source.hwnd != 0
         {
@@ -428,8 +439,14 @@ impl Studio {
         let discarded = dropped.clone();
         let failed = Arc::new(AtomicU64::new(0));
         let failures = failed.clone();
+        let log = self.log.clone();
         thread::spawn(move || {
             for line in BufReader::new(out).lines().map_while(Result::ok) {
+                if line.starts_with('[') {
+                    if let Some(msg) = diagnostics::classify(&line) {
+                        log.add("Motor", msg);
+                    }
+                }
                 if let Some(n) = line
                     .strip_prefix("drop_frames=")
                     .and_then(|s| s.trim().parse().ok())
@@ -486,10 +503,15 @@ impl Studio {
 }
 impl eframe::App for Studio {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        if ctx.input(|i| i.viewport().close_requested()) && self.session.is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.ask_stop(true);
+        }
         let fps = self.fps();
         let mut status = "En espera".to_owned();
         if let Some(s) = &mut self.session {
             s.check_file();
+            self.watch.poll(s, &self.mix, &self.log);
             if let Some(audio) = &mut s.audio {
                 audio.recover(&self.mix);
             }
@@ -521,6 +543,14 @@ impl eframe::App for Studio {
                 )
             };
             if let Ok(Some(code)) = s.child.try_wait() {
+                self.log.add(
+                    "Sesión",
+                    if s.stop.is_some() && code.success() {
+                        "Finalizada"
+                    } else {
+                        "Interrumpida. Revisa el codificador y las fuentes."
+                    },
+                );
                 self.message = if code.success() && n > 0 && s.stop.is_some() {
                     match &s.file {
                         Some(_) if s.copy_failed() => "El directo terminó con un error en la copia local. Revisa el archivo.".into(),
@@ -547,7 +577,17 @@ impl eframe::App for Studio {
                 status = "En espera".into();
             }
         }
+        if self.session.is_none() {
+            self.confirm_stop = None;
+            if self.exit_after_stop {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
+        }
         self.workspace(ctx, &status);
+        self.log.ui(ctx, &mut self.show_log);
+        self.global_keys(ctx);
+        self.stop_dialog(ctx);
     }
 }
 fn main() -> eframe::Result {
@@ -578,6 +618,7 @@ fn main() -> eframe::Result {
             let demo = std::env::args().any(|arg| arg == "--ensayo");
             let mut app = Studio {
                 repaint: Some(cc.egui_ctx.clone()),
+                hotkeys: hotkeys::Hotkeys::load(&cc.egui_ctx),
                 camera: usize::from(demo),
                 want_preview: demo,
                 editing: demo,
@@ -798,7 +839,15 @@ mod tests {
             nvenc: true,
             ..Default::default()
         };
-        let mut session = app.start(Mode::Record).unwrap();
+        let mut app = app;
+        app.session = Some(app.start(Mode::Record).unwrap());
+        app.ask_stop(false);
+        assert_eq!(app.confirm_stop, Some(false));
+        app.ask_stop(true);
+        assert_eq!(app.confirm_stop, Some(true));
+        assert!(app.session.as_ref().unwrap().stop.is_none());
+        app.confirm_stop = None;
+        let mut session = app.session.take().unwrap();
         let file = std::env::current_exe()
             .unwrap()
             .with_file_name(session.file.as_ref().unwrap());

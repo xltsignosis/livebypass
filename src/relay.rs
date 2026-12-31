@@ -42,6 +42,7 @@ struct Sink {
 }
 #[derive(Default)]
 struct Stats {
+    issue: Mutex<Option<&'static str>>,
     sent: AtomicU64,
     overflow: AtomicBool,
     progress: AtomicU64,
@@ -109,6 +110,7 @@ fn ingest(mut pipe: std::fs::File, bus: Shared) -> IoResult<()> {
 
 #[derive(Default, Clone)]
 struct Report {
+    issue: Option<&'static str>,
     state: String,
     kbps: u64,
     target: u32,
@@ -164,6 +166,8 @@ fn publish(
     target: u32,
     run: &AtomicBool,
     report: &Mutex<Report>,
+    log: &diagnostics::Log,
+    name: &'static str,
 ) -> End {
     let mut cmd = ff();
     cmd.args([
@@ -243,6 +247,11 @@ fn publish(
     let counters = stats.clone();
     let progress = thread::spawn(move || {
         for line in BufReader::new(errors).lines().map_while(Result::ok) {
+            if line.starts_with('[') || line.starts_with("Error") {
+                if let Some(msg) = diagnostics::classify(&line) {
+                    counters.issue.lock().unwrap().get_or_insert(msg);
+                }
+            }
             if let Some(bytes) = line
                 .strip_prefix("total_size=")
                 .and_then(|v| v.trim().parse::<u64>().ok())
@@ -294,11 +303,13 @@ fn publish(
         if progress != prev {
             if prev == 0 {
                 healthy = Instant::now();
+                log.add(name, "Envío activo");
             }
             prev = progress;
             last = Instant::now();
             let mut r = report.lock().unwrap();
             r.online = true;
+            r.issue = None;
             r.state = "Enviando".into();
             if sample.elapsed() >= Duration::from_secs(1) {
                 let total = stats.sent.load(Ordering::Relaxed);
@@ -349,13 +360,20 @@ fn publish(
     let _ = progress.join();
     let mut r = report.lock().unwrap();
     r.online = false;
+    r.issue = *stats.issue.lock().unwrap();
     r.kbps = 0;
     r.dropped += stats.queued_video.load(Ordering::Relaxed);
     end
 }
 
 impl Link {
-    fn start(bus: Shared, url: String, policy: Policy) -> Self {
+    fn start(
+        bus: Shared,
+        url: String,
+        policy: Policy,
+        log: diagnostics::Log,
+        name: &'static str,
+    ) -> Self {
         let running = Arc::new(AtomicBool::new(true));
         let report = Arc::new(Mutex::new(Report::default()));
         let run = running.clone();
@@ -370,18 +388,32 @@ impl Link {
                     r.target = target;
                 }
                 let start = Instant::now();
-                let reason = publish(&url, &bus, &policy, target, &run, &state);
+                log.add(name, "Conectando");
+                let reason = publish(&url, &bus, &policy, target, &run, &state, &log, name);
                 if start.elapsed().as_secs() >= 20 {
                     failures = 0;
                 }
                 match reason {
                     End::Stop => break,
                     End::Recover => {
+                        log.add(name, "Conexión estable. Recuperando calidad.");
                         target = policy.raise(target);
                         continue;
                     }
-                    End::Congested => target = policy.lower(target),
-                    End::Offline => {}
+                    End::Congested => {
+                        log.add(name, "Envío congestionado. Reconectando.");
+                        target = policy.lower(target)
+                    }
+                    End::Offline => {
+                        log.add(
+                            name,
+                            state
+                                .lock()
+                                .unwrap()
+                                .issue
+                                .unwrap_or("Sin conexión. Comprueba servidor, clave y red."),
+                        );
+                    }
                 }
                 let seconds = backoff(failures);
                 failures += 1;
@@ -406,6 +438,7 @@ impl Link {
 }
 
 pub struct Relay {
+    log: diagnostics::Log,
     buses: Vec<Shared>,
     links: [Option<Link>; 4],
     policy: Policy,
@@ -427,6 +460,7 @@ impl Relay {
     pub fn new(app: &Studio, file: Option<&str>) -> Result<Self, &'static str> {
         app.routes.url()?;
         let mut relay = Self {
+            log: app.log.clone(),
             buses: Vec::new(),
             links: Default::default(),
             clients: vec![],
@@ -484,6 +518,8 @@ impl Relay {
                 self.buses[routes.track(i)].clone(),
                 url,
                 self.policy.clone(),
+                self.log.clone(),
+                SERVICES[i],
             ));
         }
     }
@@ -510,12 +546,15 @@ impl Relay {
                         ));
                     if r.online {
                         ui.label(format!("{} kbps", r.kbps));
+                    } else if let Some(issue) = r.issue {
+                        ui.colored_label(Color32::GOLD, issue);
                     }
                     if r.target > 0 && r.target < self.policy.ceiling {
                         ui.colored_label(Color32::GOLD, format!("Adaptado · {} kbps", r.target));
                     }
                     if self.confirm == Some(i) {
                         if ui.button("Confirmar pausa").clicked() {
+                            self.log.add(SERVICES[i], "Envío pausado");
                             self.links[i] = None;
                             let _ = routes.toggle(i, false);
                             self.confirm = None;

@@ -105,6 +105,59 @@ impl Config {
         })
     }
 }
+// Draw directly into YUV420 so a failed renderer cannot take down the card.
+fn emergency(frame: &mut [u8], w: usize, h: usize, dual: bool) {
+    use font8x8::{UnicodeFonts, BASIC_FONTS};
+    frame[..w * h].fill(32);
+    frame[w * h..].fill(128);
+    for portrait in 0..=usize::from(dual) {
+        let (width, height) = if portrait == 1 {
+            (h, w / 2)
+        } else {
+            (if dual { w / 2 } else { w }, h)
+        };
+        let scale = width.min(height) / 96;
+        for (line, text) in ["VOLVEMOS", "PRONTO"].iter().enumerate() {
+            let x0 = (width - text.len() * 8 * scale) / 2;
+            let y0 = height / 2 + line * 11 * scale - 9 * scale;
+            for (letter, c) in text.chars().enumerate() {
+                for (row, mask) in BASIC_FONTS.get(c).unwrap().iter().enumerate() {
+                    for col in 0..8 {
+                        if mask & (1 << col) == 0 {
+                            continue;
+                        }
+                        let left = x0 + (letter * 8 + col) * scale;
+                        let top = y0 + row * scale;
+                        for y in top..top + scale {
+                            for x in left..left + scale {
+                                let offset = if portrait == 1 {
+                                    x * w + w - 1 - y
+                                } else {
+                                    y * w + x
+                                };
+                                frame[offset] = if line == 0 { 233 } else { 185 };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+#[test]
+fn emergency_layouts() {
+    for (w, h, dual) in [(1280, 720, false), (720, 1280, false), (2560, 720, true)] {
+        let mut buf = vec![0; w * h * 3 / 2];
+        emergency(&mut buf, w, h, dual);
+        for side in 0..=usize::from(dual) {
+            let span = if dual { w / 2 } else { w };
+            assert!(buf[..w * h]
+                .chunks_exact(w)
+                .any(|row| row[side * span..(side + 1) * span].contains(&233)));
+        }
+        assert!(buf[w * h..].iter().all(|b| *b == 128));
+    }
+}
 fn mix(out: &mut [u8], from: &[u8], to: &[u8], weight: u16) {
     let a = 256 - weight;
     for ((d, &x), &y) in out.iter_mut().zip(from).zip(to) {
@@ -124,7 +177,7 @@ impl Mixer {
         match self.state.load(Ordering::Acquire) {
             1 => Some("Preparando escena…"),
             2 => Some("Transición en curso"),
-            3 => Some("Fuente perdida · Salida en negro. Reintentando…"),
+            3 => Some("Volvemos pronto · Recuperando la fuente…"),
             4 => Some("Sin cámara · Buscando el dispositivo original…"),
             _ => None,
         }
@@ -276,8 +329,8 @@ impl Mixer {
                         *r.spare.lock().unwrap() = Some(old);
                     }
                 }
-                let failed = retry.is_none()
-                    && probe.is_none()
+                // Camera discovery must not mask loss of the main source.
+                let failed = (renderer.is_some() || (retry.is_none() && probe.is_none()))
                     && (opening.is_none()
                         && renderer
                             .as_mut()
@@ -285,13 +338,15 @@ impl Mixer {
                         || (waiting && opened.elapsed() > Duration::from_secs(6))
                         || (!waiting && last_frame.elapsed() > Duration::from_secs(5)));
                 if failed {
+                    probe = None;
                     let fallback = !without_camera && !desired.camera.is_empty();
                     if fallback && outgoing.is_some() && status.load(Ordering::Acquire) == 4 {
                         renderer = outgoing.take();
+                        last_frame = Instant::now();
                         without_camera = true;
                         retry = Some(Instant::now() + Duration::from_secs(5));
                     } else {
-                        current.copy_from_slice(&black);
+                        emergency(&mut current, w, h, dual);
                         renderer = None;
                         outgoing = None;
                         without_camera = !desired.camera.is_empty();
@@ -389,6 +444,42 @@ impl Studio {
         graph.push_str(",format=rgb24[preview]");
         c.args(["-filter_complex_threads", "2", "-filter_complex", &graph]);
     }
+}
+#[test]
+#[ignore = "Fallo de captura y recuperación con FFmpeg"]
+fn emergency_recovery() {
+    let mut app = Studio::default();
+    app.deck.list[0].card = true;
+    app.deck.list.push(app.deck.current().clone());
+    let s = app.start(Mode::Rehearse).unwrap();
+    let mixer = s.mixer.as_ref().unwrap();
+    let wait = |n| {
+        let start = Instant::now();
+        while mixer.state.load(Ordering::Acquire) != n {
+            assert!(
+                start.elapsed() < Duration::from_secs(12),
+                "Estado {:?}",
+                mixer.status()
+            );
+            thread::sleep(Duration::from_millis(60));
+        }
+    };
+    wait(0);
+    mixer.interrupt.store(true, Ordering::Release);
+    wait(3);
+    let frames = s.image.frames.load(Ordering::Relaxed);
+    thread::sleep(Duration::from_millis(1100));
+    assert!(s.image.frames.load(Ordering::Relaxed) > frames);
+    assert!(s
+        .image
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .pixels
+        .iter()
+        .any(|p| p.g() > 210));
+    wait(0);
 }
 #[test]
 #[ignore = "Synthetic camera recovery with bundled FFmpeg"]

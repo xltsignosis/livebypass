@@ -25,6 +25,67 @@ fn section(ui: &mut egui::Ui, title: &str) {
     ui.label(RichText::new(title).size(12.).strong().color(GREEN));
 }
 impl Studio {
+    pub fn ask_stop(&mut self, exit: bool) {
+        if let Some(session) = &mut self.session {
+            if session.stop.is_some() {
+                self.exit_after_stop |= exit;
+            } else if session.rehearsal {
+                self.exit_after_stop = exit;
+                session.finish();
+            } else {
+                self.confirm_stop = Some(exit || self.confirm_stop == Some(true));
+            }
+        }
+    }
+    pub fn stop_dialog(&mut self, ctx: &egui::Context) {
+        let Some(exit) = self.confirm_stop else {
+            return;
+        };
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        let title = if session.live {
+            "¿Finalizar el directo?"
+        } else {
+            "¿Finalizar la grabación?"
+        };
+        egui::Window::new(title)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                if session.live {
+                    ui.label("Se desconectarán todas las plataformas.");
+                }
+                if session.file.is_some() {
+                    ui.label("Se finalizará el archivo MP4.");
+                }
+                if exit {
+                    ui.label("Rust Studio se cerrará al terminar.");
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Continuar sesión").clicked()
+                        || ctx.input(|i| i.key_pressed(egui::Key::Escape))
+                    {
+                        self.confirm_stop = None;
+                    } else if ui
+                        .add(
+                            Button::new(if exit {
+                                "Finalizar y salir"
+                            } else {
+                                "Finalizar"
+                            })
+                            .fill(Color32::from_rgb(166, 46, 68)),
+                        )
+                        .clicked()
+                    {
+                        self.exit_after_stop = exit;
+                        self.confirm_stop = None;
+                        session.finish();
+                    }
+                });
+            });
+    }
     fn settings_ui(&mut self, ui: &mut egui::Ui) {
         section(ui, "CAPTURA");
         let selected = if self.deck.current().card {
@@ -75,7 +136,7 @@ impl Studio {
         }
         ui.separator();
         section(ui, "AUDIO");
-        ui.checkbox(&mut self.desktop, "Audio del escritorio");
+        self.application_audio_ui(ui);
         ui.horizontal(|ui| {
             egui::ComboBox::from_id_salt("mic")
                 .width((ui.available_width() - 78.).max(100.))
@@ -96,7 +157,7 @@ impl Studio {
             }
         });
         ui.separator();
-        self.mix.ui(ui, self.channels(), false);
+        self.mix.ui(ui, self.channels(), false, &self.apps);
         section(ui, "SALIDA DE VÍDEO");
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.hd, false, "720p");
@@ -245,7 +306,7 @@ impl Studio {
         }
         if self.mixed_audio() {
             section(ui, "MEZCLADOR");
-            self.mix.ui(ui, self.channels(), true);
+            self.mix.ui(ui, self.channels(), true, &self.apps);
             ui.weak("Salida general");
         }
         section(ui, "RENDIMIENTO");
@@ -303,6 +364,15 @@ impl Studio {
         self.store_scene();
         match self.start(mode) {
             Ok(s) => {
+                self.watch = Default::default();
+                self.log.add(
+                    "Sesión",
+                    match mode {
+                        Mode::Live => "Directo iniciado",
+                        Mode::Record => "Grabación iniciada",
+                        Mode::Rehearse => "Ensayo iniciado",
+                    },
+                );
                 if s.rehearsal {
                     self.chat.demo()
                 } else if self.chat.demo {
@@ -312,12 +382,17 @@ impl Studio {
                 self.message.clear();
                 self.meter_time = None;
             }
-            Err(msg) => self.message = msg.into(),
+            Err(msg) => {
+                self.log.add("Inicio", msg);
+                self.message = msg.into()
+            }
         }
         ctx.request_repaint();
     }
     pub fn workspace(&mut self, ctx: &egui::Context, status: &str) {
-        self.shortcuts(ctx);
+        if self.confirm_stop.is_none() {
+            self.shortcuts(ctx);
+        }
         let mut action = None;
         let busy = self.session.is_some();
         egui::TopBottomPanel::top("header")
@@ -346,14 +421,15 @@ impl Studio {
                     ui.colored_label(GREEN, status);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if let Some(s) = &mut self.session {
-                            if ui
-                                .add_sized(
-                                    [145., 36.],
-                                    Button::new("Detener").fill(Color32::from_rgb(166, 46, 68)),
-                                )
-                                .clicked()
+                            if s.stop.is_none()
+                                && ui
+                                    .add_sized(
+                                        [145., 36.],
+                                        Button::new("Detener").fill(Color32::from_rgb(166, 46, 68)),
+                                    )
+                                    .clicked()
                             {
-                                s.finish()
+                                self.ask_stop(false)
                             }
                         } else {
                             if ui
@@ -399,6 +475,12 @@ impl Studio {
             .frame(Frame::none().inner_margin(10.).fill(PANEL))
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
+                    if ui.small_button("Diagnóstico").clicked() {
+                        self.show_log = true;
+                    }
+                    if ui.small_button("Atajos").clicked() {
+                        self.hotkeys.open = true;
+                    }
                     ui.colored_label(GREEN, if self.nvenc { "NVENC" } else { "x264" });
                     ui.separator();
                     if !self.message.is_empty() {
@@ -430,6 +512,10 @@ impl Studio {
             .frame(Frame::none().inner_margin(14.).fill(PANEL))
             .show(ctx, |ui| {
                 if busy {
+                    if self.confirm_stop.is_some() || self.session.as_ref().unwrap().stop.is_some()
+                    {
+                        ui.disable();
+                    }
                     egui::ScrollArea::vertical()
                         .id_salt("live")
                         .show(ui, |ui| self.live_ui(ui));

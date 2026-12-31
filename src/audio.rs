@@ -1,4 +1,5 @@
 use super::*;
+mod application;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::{
     collections::VecDeque,
@@ -51,19 +52,32 @@ impl Strip {
 }
 #[derive(Default)]
 pub struct Mix {
-    strips: [Strip; 3],
+    strips: [Strip; 6],
     voice: AtomicBool,
 }
 impl Mix {
-    pub fn silent(&self, enabled: [bool; 3]) -> bool {
+    pub fn toggle_mic(&self) -> bool {
+        !self.strips[1].mute.fetch_xor(true, Ordering::Relaxed)
+    }
+    pub fn lost(&self) -> [bool; 6] {
+        std::array::from_fn(|i| self.strips[i].lost.load(Ordering::Acquire))
+    }
+
+    pub fn silent(&self, enabled: [bool; 6]) -> bool {
         self.strips
             .iter()
             .zip(enabled)
             .all(|(s, on)| !on || s.gain() == 0.)
     }
-    pub fn ui(&self, ui: &mut egui::Ui, enabled: [bool; 3], live: bool) {
-        for (i, label) in ["Escritorio", "Micrófono", "Vídeo"].iter().enumerate() {
-            if !enabled[i] {
+    pub fn ui(
+        &self,
+        ui: &mut egui::Ui,
+        enabled: [bool; 6],
+        live: bool,
+        apps: &[Option<source::Source>; 3],
+    ) {
+        for (i, on) in enabled.into_iter().enumerate() {
+            if !on {
                 continue;
             }
             let strip = &self.strips[i];
@@ -71,7 +85,17 @@ impl Mix {
                 let mut muted = strip.mute.load(Ordering::Relaxed);
                 let mut percent = strip.volume.load(Ordering::Relaxed);
                 ui.horizontal_wrapped(|ui| {
-                    ui.strong(*label);
+                    if i < 3 {
+                        ui.strong(["Escritorio", "Micrófono", "Vídeo"][i]);
+                    } else if let Some(app) = &apps[i - 3] {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("App {} · {}", i - 2, app.name())).strong(),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(app.name());
+                    }
                     if ui
                         .selectable_label(muted, if muted { "Silenciado" } else { "Silenciar" })
                         .clicked()
@@ -234,7 +258,7 @@ impl Reader {
 struct Processor {
     previous: Stereo,
     high: Stereo,
-    gain: [f32; 3],
+    gain: [f32; 6],
 }
 impl Processor {
     fn add(&mut self, mix: &Mix, index: usize, block: &[Stereo], sum: &mut [Stereo]) {
@@ -343,7 +367,8 @@ impl Drop for Media {
 }
 
 pub struct Inputs {
-    channels: [Option<Input>; 3],
+    captures: Vec<application::Capture>,
+    channels: [Option<Input>; 6],
     media: Media,
     mix: Arc<Mix>,
 }
@@ -355,7 +380,23 @@ impl Inputs {
             strip.peak.store(0, Ordering::Relaxed);
             strip.lost.store(false, Ordering::Relaxed);
         }
-        let mut channels = [None, None, None];
+        let mut channels = std::array::from_fn(|_| None);
+        let mut captures = Vec::new();
+        for (i, source) in app.apps.iter().enumerate() {
+            if let Some(source) = source {
+                if app.desktop || !source.still_same_process() {
+                    return Err("Vuelve a elegir la aplicación de audio.");
+                }
+                let input = Input::new(RATE);
+                captures.push(application::Capture::start(
+                    source.pid,
+                    input.queue.clone(),
+                    mix.clone(),
+                    i + 3,
+                )?);
+                channels[i + 3] = Some(input);
+            }
+        }
         if app.desktop {
             channels[0] = Some(Input::open(
                 host.default_output_device()
@@ -381,6 +422,7 @@ impl Inputs {
             ..Input::new(RATE)
         });
         Ok(Self {
+            captures,
             channels,
             media,
             mix,
@@ -459,6 +501,7 @@ impl Inputs {
             }
         });
         AudioHandle {
+            _captures: self.captures,
             streams,
             replace,
             microphone,
@@ -472,6 +515,7 @@ impl Inputs {
     }
 }
 pub struct AudioHandle {
+    _captures: Vec<application::Capture>,
     streams: [Option<cpal::Stream>; 2],
     replace: std::sync::mpsc::Sender<(usize, Reader)>,
     microphone: Option<String>,
@@ -579,6 +623,22 @@ mod tests {
         wait_for_video(&s.frames, before + 30);
     }
     #[test]
+    fn independent_application_strips() {
+        let mix = Mix::default();
+        let mut p = Processor::default();
+        let mut sum = [[0.; 2]; BLOCK];
+        mix.strips[3].volume.store(50, Ordering::Relaxed);
+        mix.strips[4].mute.store(true, Ordering::Relaxed);
+        mix.strips[5].volume.store(150, Ordering::Relaxed);
+        assert!(mix.toggle_mic());
+        for (i, sample) in [[0.5, 0.], [0.8, 0.8], [0., 0.25]].into_iter().enumerate() {
+            p.add(&mix, i + 3, &[sample; BLOCK], &mut sum);
+        }
+        assert_eq!(sum[BLOCK - 1], [0.25, 0.375]);
+        assert!(!mix.toggle_mic());
+        assert!(mix.silent([false, false, false, false, true, false]));
+    }
+    #[test]
     fn independent_gains_and_live_mute() {
         let mix = Mix::default();
         let mut p = Processor::default();
@@ -595,8 +655,8 @@ mod tests {
             p.add(&mix, index, &[[0.25; 2]; BLOCK], &mut sum);
         }
         assert_eq!(sum[BLOCK - 1], [0.5; 2]);
-        assert!(mix.silent([false, true, false]));
-        assert!(!mix.silent([true, true, false]));
+        assert!(mix.silent([false, true, false, false, false, false]));
+        assert!(!mix.silent([true, true, false, false, false, false]));
         mix.strips[1].mute.store(false, Ordering::Relaxed);
         mix.voice.store(true, Ordering::Relaxed);
         sum.fill([0.; 2]);

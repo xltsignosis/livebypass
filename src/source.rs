@@ -11,7 +11,7 @@ extern "system" {
 #[derive(Clone, Default)]
 pub struct Source {
     pub hwnd: isize,
-    pid: u32,
+    pub pid: u32,
     title: String,
 }
 impl Source {
@@ -29,7 +29,7 @@ impl Source {
             &self.title
         }
     }
-    fn list() -> Vec<Self> {
+    pub fn list() -> Vec<Self> {
         unsafe extern "system" fn collect(hwnd: isize, param: isize) -> i32 {
             let mut pid = 0;
             GetWindowThreadProcessId(hwnd, &mut pid);
@@ -56,6 +56,13 @@ impl Source {
             EnumWindows(collect, &mut list as *mut Vec<Self> as isize);
         }
         list
+    }
+    pub fn still_same_process(&self) -> bool {
+        let mut pid = 0;
+        unsafe {
+            GetWindowThreadProcessId(self.hwnd, &mut pid);
+        }
+        pid != 0 && pid == self.pid
     }
     pub fn input(&self) -> Result<String, &'static str> {
         if self.hwnd == -1 {
