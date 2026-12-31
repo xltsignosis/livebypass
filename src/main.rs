@@ -109,6 +109,7 @@ struct Session {
     highlight: Option<chat::Highlight>,
     mixer: Option<mixer::Mixer>,
     _capture: Option<capture::Capture>,
+    _camera: Option<capture::Capture>,
     dual: bool,
     rehearsal: bool,
     image: preview::Picture,
@@ -329,11 +330,12 @@ impl Studio {
         }
         let rate = format!("{}k", self.bitrate());
         let highlight = chat::Highlight::open(&mut c).ok();
-        if mixer.is_some() {
+        let camera = if mixer.is_some() {
             self.program(&mut c, dual);
+            None
         } else {
-            self.video(&mut c, false, dual, false);
-        }
+            self.video(&mut c, false, dual, false)?
+        };
         if inputs.is_some() {
             c.arg("-shortest");
         }
@@ -366,9 +368,13 @@ impl Studio {
                 "-c:v",
                 "libx264",
                 "-threads",
-                "3",
+                if !local && self.fps() >= 48 { "5" } else { "3" },
                 "-preset",
-                "veryfast",
+                if !local && self.fps() >= 48 {
+                    "superfast"
+                } else {
+                    "veryfast"
+                },
                 "-tune",
                 "zerolatency",
             ]);
@@ -424,6 +430,9 @@ impl Studio {
         }
         if let Some(window) = &capture {
             let _ = window.client.send(child.id());
+        }
+        if let Some(cam) = &camera {
+            let _ = cam.client.send(child.id());
         }
         if let Some(m) = &mixer {
             let _ = m.client.send(child.id());
@@ -486,6 +495,7 @@ impl Studio {
             highlight,
             mixer,
             _capture: capture,
+            _camera: camera,
             dual,
             rehearsal,
             image,

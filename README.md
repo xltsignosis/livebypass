@@ -123,6 +123,12 @@ Todos los destinos comparten el audio y, por defecto, la imagen. A 720p y 30 FPS
 
 ### Estabilidad del directo
 
+La webcam física se captura en un proceso FFmpeg independiente. La aplicación conserva la última imagen disponible y la reutiliza al componer el vídeo. Una webcam de 10 o 30 FPS puede así convivir con un escritorio a 60 FPS. En **Estudio** y en **Rendimiento** puedes ver la frecuencia real de la cámara. No se interpolan imágenes. El proceso adicional consume algo de memoria y se cierra al liberar la cámara.
+
+En **Rendimiento**, compara los FPS de **Escena** con los de **Codificación** y el valor junto a cada destino. Escena cuenta los fotogramas que entrega el compositor al mezclador, aunque la imagen sea estática. El codificador puede repetir un fotograma para mantener el ritmo si se retrasa la captura. El contador de cada destino mide la salida local de FFmpeg. Comprueba también la recepción en la plataforma.
+
+Si la escena pierde fluidez, prueba con un solo lienzo y sin efectos de cámara. Si baja la codificación, prueba NVENC en una GPU compatible. Si solo baja un destino, revisa los reintentos y el ancho de banda de subida. Para minimizar el retraso, la captura de ventanas y el mezclador conservan como máximo dos fotogramas pendientes por etapa. A partir de 48 FPS, x264 usa un ajuste más rápido en directo y ensayo, con posible pérdida de detalle en escenas de mucho movimiento.
+
 - Durante la emisión, pulsa **Pausar** y **Confirmar pausa** para desconectar un destino. Puedes configurar y **Activar** otro sin reiniciar la sesión. Para usar los dos formatos hay que iniciar el directo con doble lienzo. Si pausas todos los destinos, la sesión local continúa hasta pulsar **Detener**. La plataforma puede dar por finalizado un directo al desconectar.
 - Cada destino tiene una cola limitada y un proceso FFmpeg independiente que normalmente copia el vídeo y el audio ya codificados. Esto añade consumo de memoria por destino. Si falla una conexión, los reintentos esperan 1, 2, 4, 8 y después 10 segundos entre intentos. Una clave incorrecta requiere pausar y corregir la configuración.
 - **Bitrate adaptativo** está activo por defecto en la revisión previa. Si se llena la cola o el envío deja de avanzar durante cuatro segundos después de conectar, el objetivo de vídeo baja un 30 % hasta un mínimo de un tercio del original. Tras 90 segundos estables intenta subir un 20 % del valor inicial. Cada ajuste reconecta brevemente ese destino. Mientras esté reducido se recodifica con x264 y aumenta el uso de CPU.

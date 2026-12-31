@@ -14,6 +14,8 @@ use windows_sys::Win32::{
 
 #[derive(Default)]
 pub struct Performance {
+    fresh: Option<(Instant, u64)>,
+    scene_fps: Option<f64>,
     time: Option<Instant>,
     previous: HashMap<u32, u64>,
     cpu: f64,
@@ -68,7 +70,24 @@ fn usage(id: u32) -> Option<(u64, u64)> {
     }
 }
 impl Performance {
-    pub fn ui(&mut self, ui: &mut egui::Ui) {
+    pub fn ui(&mut self, ui: &mut egui::Ui, session: &Session, target: u64) {
+        if let Some(mixer) = &session.mixer {
+            let rate = mixer.camera_rate.load(Ordering::Relaxed);
+            if rate > 0 {
+                ui.label(format!("Cámara · {:.1} FPS",rate as f64/10.)).on_hover_text("Imágenes nuevas de la webcam por segundo. El escritorio mantiene su propio ritmo.");
+            }
+            let count = mixer.fresh.load(Ordering::Relaxed);
+            let (start, before) = *self.fresh.get_or_insert((Instant::now(), count));
+            if start.elapsed() >= Duration::from_secs(2) {
+                self.scene_fps =
+                    Some(count.saturating_sub(before) as f64 / start.elapsed().as_secs_f64());
+                self.fresh = Some((Instant::now(), count));
+            }
+            if let Some(fps) = self.scene_fps {
+                let slow = fps < target as f64 * 0.9;
+                ui.colored_label(if slow{Color32::GOLD}else{GREEN},format!("Escena · {fps:.1} de {target} FPS")).on_hover_text("Fotogramas que llegan del compositor antes de que el motor repita alguno. La cámara puede tener otra velocidad.");
+            }
+        }
         if self
             .time
             .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))

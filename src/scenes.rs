@@ -571,7 +571,7 @@ fn border_in_rendered_canvases() {
         let mut cmd = ff();
         cmd.args(["-v", "error"]);
         app.capture_input(&mut cmd).unwrap();
-        app.video(&mut cmd, false, dual, true);
+        let _camera = app.video(&mut cmd, false, dual, true).unwrap();
         let mut child = cmd
             .stdout(Stdio::piped())
             .stdin(Stdio::null())

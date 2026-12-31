@@ -63,6 +63,34 @@ impl Studio {
         }
     }
 }
+#[test]
+#[ignore = "Vista previa con webcam lenta y escritorio a 60 FPS"]
+fn slow_camera_preview() {
+    let app = Studio {
+        camera: 2,
+        cameras: vec!["Off".into(), "Demo".into(), "test:slow".into()],
+        fps_index: 6,
+        ..Default::default()
+    };
+    let monitor = app.monitor().unwrap();
+    let start = Instant::now();
+    while monitor.image.frames.load(Ordering::Relaxed) < 60 {
+        assert!(start.elapsed() < Duration::from_secs(8));
+        thread::sleep(Duration::from_millis(50));
+    }
+    let before = monitor.image.frames.load(Ordering::Relaxed);
+    thread::sleep(Duration::from_secs(3));
+    let frames = monitor.image.frames.load(Ordering::Relaxed) - before;
+    assert!(frames > 150, "{frames} capturados en tres segundos");
+    assert!((80..=120).contains(
+        &monitor
+            .camera
+            .as_ref()
+            .unwrap()
+            .camera_rate
+            .load(Ordering::Relaxed)
+    ));
+}
 pub fn read(child: &mut Child, layout: Layout, ctx: Option<egui::Context>) -> Picture {
     let mut stream = child.stdout.take().unwrap();
     let image = Picture::default();
@@ -93,6 +121,7 @@ pub fn read(child: &mut Child, layout: Layout, ctx: Option<egui::Context>) -> Pi
     image
 }
 pub struct Monitor {
+    camera: Option<crate::capture::Capture>,
     _capture: Option<crate::capture::Capture>,
     started: Instant,
     pub child: Child,
@@ -105,7 +134,14 @@ impl Drop for Monitor {
     }
 }
 impl Studio {
-    pub fn video(&self, c: &mut Command, monitor: bool, dual: bool, render: bool) {
+    pub fn video(
+        &self,
+        c: &mut Command,
+        monitor: bool,
+        dual: bool,
+        render: bool,
+    ) -> Result<Option<crate::capture::Capture>, &'static str> {
+        let mut camera = None;
         let fps = self.fps();
         let layout = self.layout(monitor, dual);
         let size = format!("{}:{}", layout.width, layout.height);
@@ -120,17 +156,15 @@ impl Studio {
                     "-i",
                     &format!("testsrc2=size=640x360:rate={fps}"),
                 ]);
-            } else if cfg!(test) {
+            } else if cfg!(test)
+                && !self.cameras.get(self.camera).is_some_and(|name| {
+                    name == "test:slow"
+                        || std::env::var("LIVEBYPASS_TEST_CAMERA").as_ref() == Ok(name)
+                })
+            {
                 c.args(["-re", "-f", "lavfi", "-i", "color=red:size=640x480:rate=30"]);
             } else {
-                c.args([
-                    "-rtbufsize",
-                    "16M",
-                    "-f",
-                    "dshow",
-                    "-i",
-                    &format!("video={}", self.cameras[self.camera]),
-                ]);
+                camera = Some(self.webcam(c, &self.cameras[self.camera], monitor, dual)?);
             }
         }
         let camera_index = if monitor || render { 1 } else { 2 };
@@ -223,7 +257,7 @@ impl Studio {
                 "rawvideo",
                 "pipe:1",
             ]);
-            return;
+            return Ok(camera);
         }
         if !monitor {
             if !dual {
@@ -245,6 +279,7 @@ impl Studio {
             ));
         }
         c.args(["-filter_complex_threads", "2", "-filter_complex", &graph]);
+        Ok(camera)
     }
     pub fn output(c: &mut Command) {
         c.args([
@@ -264,7 +299,7 @@ impl Studio {
         let mut c = ff();
         c.args(["-loglevel", "error", "-threads", "1"]);
         let capture = self.capture_input(&mut c)?;
-        self.video(&mut c, true, false, false);
+        let camera = self.video(&mut c, true, false, false)?;
         Self::output(&mut c);
         let mut child = c
             .stdin(Stdio::null())
@@ -275,8 +310,12 @@ impl Studio {
         if let Some(window) = &capture {
             let _ = window.client.send(child.id());
         }
+        if let Some(cam) = &camera {
+            let _ = cam.client.send(child.id());
+        }
         let image = read(&mut child, self.layout(true, false), self.repaint.clone());
         Ok(Monitor {
+            camera,
             child,
             image,
             _capture: capture,
@@ -297,6 +336,16 @@ impl Studio {
             });
         if self.cameras.len() == 2 {
             ui.weak("Windows no detectó una cámara.");
+        }
+        if let Some(cam) = self.monitor.as_ref().and_then(|m| m.camera.as_ref()) {
+            let rate = cam.camera_rate.load(Ordering::Relaxed);
+            if rate > 0 {
+                ui.weak(format!(
+                    "Webcam · {:.1} FPS  ·  Salida · {} FPS",
+                    rate as f64 / 10.,
+                    self.fps()
+                ));
+            }
         }
         ui.horizontal_wrapped(|ui| {
             if ui.button("Buscar cámaras").clicked() {
@@ -385,7 +434,7 @@ impl Studio {
                 if self
                     .monitor
                     .as_mut()
-                    .is_some_and(|m| matches!(m.child.try_wait(), Ok(Some(_))) || (self.texture.is_none() && m.started.elapsed()>Duration::from_secs(9) && m.image.lock().unwrap().is_none()))
+                    .is_some_and(|m| m.camera.as_ref().is_some_and(capture::Capture::stopped) || matches!(m.child.try_wait(), Ok(Some(_))) || (self.texture.is_none() && m.started.elapsed()>Duration::from_secs(9) && m.image.lock().unwrap().is_none()))
                 {
                     self.monitor = None;
                     self.want_preview = false;
@@ -408,7 +457,10 @@ impl Studio {
                 if let Some(pic) = picture {
                     // Also detect a failed capture when no frames arrive.
                     ctx.request_repaint_after(Duration::from_millis(500));
-                    if let Some(img) = pic.lock().unwrap().take() {
+                    // Release the frame slot before the GPU upload so a slow UI
+                    // cannot hold up the FFmpeg output reader.
+                    let next=pic.lock().unwrap().take();
+                    if let Some(img) = next {
                         if !busy {
                     if is_black(&img,layout){self.dark_since.get_or_insert_with(Instant::now);}else{self.dark_since=None;}
                 }

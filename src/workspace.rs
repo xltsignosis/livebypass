@@ -310,7 +310,7 @@ impl Studio {
             ui.weak("Salida general");
         }
         section(ui, "RENDIMIENTO");
-        self.performance.ui(ui);
+        self.performance.ui(ui, s, self.fps());
         ui.weak(format!(
             "Fotogramas descartados por FFmpeg · {}",
             s.dropped.load(Ordering::Relaxed)
@@ -364,6 +364,7 @@ impl Studio {
         self.store_scene();
         match self.start(mode) {
             Ok(s) => {
+                self.performance = Default::default();
                 self.watch = Default::default();
                 self.log.add(
                     "Sesión",

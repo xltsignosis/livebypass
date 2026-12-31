@@ -42,6 +42,7 @@ struct Sink {
 }
 #[derive(Default)]
 struct Stats {
+    frames: AtomicU64,
     issue: Mutex<Option<&'static str>>,
     sent: AtomicU64,
     overflow: AtomicBool,
@@ -110,6 +111,7 @@ fn ingest(mut pipe: std::fs::File, bus: Shared) -> IoResult<()> {
 
 #[derive(Default, Clone)]
 struct Report {
+    fps: f64,
     issue: Option<&'static str>,
     state: String,
     kbps: u64,
@@ -203,11 +205,15 @@ fn publish(
             "-c:v",
             "libx264",
             "-preset",
-            "veryfast",
+            if policy.fps >= 48 {
+                "ultrafast"
+            } else {
+                "veryfast"
+            },
             "-tune",
             "zerolatency",
             "-threads",
-            "2",
+            "4",
             "-b:v",
             &rate,
             "-maxrate",
@@ -258,6 +264,12 @@ fn publish(
             {
                 counters.sent.store(bytes, Ordering::Relaxed);
             }
+            if let Some(n) = line
+                .strip_prefix("frame=")
+                .and_then(|v| v.trim().parse().ok())
+            {
+                counters.frames.store(n, Ordering::Relaxed);
+            }
             if line.starts_with("out_time_us=") {
                 counters.progress.fetch_add(1, Ordering::Relaxed);
             }
@@ -295,6 +307,7 @@ fn publish(
     let mut healthy = last;
     let mut prev = 0;
     let mut bytes = 0;
+    let mut frames = 0;
     let end = loop {
         if !run.load(Ordering::Acquire) {
             break End::Stop;
@@ -302,6 +315,9 @@ fn publish(
         let progress = stats.progress.load(Ordering::Relaxed);
         if progress != prev {
             if prev == 0 {
+                sample = Instant::now();
+                frames = stats.frames.load(Ordering::Relaxed);
+                bytes = stats.sent.load(Ordering::Relaxed);
                 healthy = Instant::now();
                 log.add(name, "Envío activo");
             }
@@ -312,6 +328,9 @@ fn publish(
             r.issue = None;
             r.state = "Enviando".into();
             if sample.elapsed() >= Duration::from_secs(1) {
+                let current = stats.frames.load(Ordering::Relaxed);
+                r.fps = current.saturating_sub(frames) as f64 / sample.elapsed().as_secs_f64();
+                frames = current;
                 let total = stats.sent.load(Ordering::Relaxed);
                 r.kbps = (total.saturating_sub(bytes) as f64 * 0.008
                     / sample.elapsed().as_secs_f64()) as u64;
@@ -362,6 +381,7 @@ fn publish(
     r.online = false;
     r.issue = *stats.issue.lock().unwrap();
     r.kbps = 0;
+    r.fps = 0.;
     r.dropped += stats.queued_video.load(Ordering::Relaxed);
     end
 }
@@ -546,6 +566,9 @@ impl Relay {
                         ));
                     if r.online {
                         ui.label(format!("{} kbps", r.kbps));
+                        if r.kbps>0 {
+                            ui.colored_label(if r.fps < self.policy.fps as f64*0.85 {Color32::GOLD}else{GREEN},format!("{:.0} FPS",r.fps)).on_hover_text("Ritmo de salida local de FFmpeg. Comprueba la recepción en la plataforma.");
+                        }
                     } else if let Some(issue) = r.issue {
                         ui.colored_label(Color32::GOLD, issue);
                     }
@@ -685,6 +708,130 @@ mod tests {
             thread::sleep(Duration::from_millis(100));
         }
         panic!("Timeout waiting for relay");
+    }
+    #[test]
+    #[ignore = "Desktop + moving camera at 1080p60 to a local RTMP discard sink"]
+    fn live_cadence() {
+        check_live_cadence(true, 1);
+    }
+    #[test]
+    #[ignore = "Comparación local sin cámara y con webcam física seleccionada explícitamente"]
+    fn live_webcam() {
+        if std::env::var_os("LIVEBYPASS_TEST_CAMERA").is_none() {
+            return;
+        }
+        check_live_cadence(true, 0);
+        check_live_cadence(true, 2);
+    }
+    #[test]
+    #[ignore = "Webcam sintética a 10 FPS con escritorio y salida RTMP a 60 FPS"]
+    fn slow_webcam() {
+        check_live_cadence(true, 3);
+    }
+    #[test]
+    #[ignore = "1080p60 local con x264"]
+    fn live_cadence_cpu() {
+        check_live_cadence(false, 1);
+    }
+    fn check_live_cadence(nvenc: bool, camera: usize) {
+        let mut app = Studio {
+            routes: destinations::Destinations::test_routes(1),
+            camera,
+            cameras: vec![
+                "Off".into(),
+                "Demo".into(),
+                std::env::var("LIVEBYPASS_TEST_CAMERA").unwrap_or_default(),
+                "test:slow".into(),
+            ],
+            fps_index: 6,
+            hd: true,
+            nvenc,
+            desktop: true,
+            ..Default::default()
+        };
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        app.routes
+            .local_test_server(0, &format!("rtmp://127.0.0.1:{port}/live"));
+        let mut receiver = Receiver(
+            ff().args([
+                "-loglevel",
+                "error",
+                "-listen",
+                "1",
+                "-probesize",
+                "32768",
+                "-analyzeduration",
+                "100000",
+                "-i",
+                &app.routes.address(0).unwrap(),
+                "-map",
+                "0:v",
+                "-c",
+                "copy",
+                "-flush_packets",
+                "1",
+                "-f",
+                "framecrc",
+                "pipe:1",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+        );
+        let stream = receiver.0.stdout.take().unwrap();
+        let count = Arc::new(AtomicU64::new(0));
+        let packets = count.clone();
+        thread::spawn(move || {
+            for l in BufReader::new(stream).lines().map_while(Result::ok) {
+                if l.starts_with('0') {
+                    packets.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+        thread::sleep(Duration::from_millis(400));
+        let s = app.start(Mode::Live).unwrap();
+        wait(|| count.load(Ordering::Relaxed) > 60);
+        let sample = || {
+            [&*s.mixer.as_ref().unwrap().fresh, &s.image.frames, &*count]
+                .map(|v| v.load(Ordering::Relaxed))
+        };
+        let start = Instant::now();
+        let before = sample();
+        thread::sleep(Duration::from_secs(6));
+        let after = sample();
+        let fps: [f64; 3] =
+            std::array::from_fn(|i| (after[i] - before[i]) as f64 / start.elapsed().as_secs_f64());
+        eprintln!("Cámara {camera}. FPS fuente, vista, receptor RTMP: {fps:.1?}");
+        assert_eq!(s.mixer.as_ref().unwrap().status(), None);
+        if camera >= 2 {
+            let rate = s
+                .mixer
+                .as_ref()
+                .unwrap()
+                .camera_rate
+                .load(Ordering::Relaxed);
+            eprintln!("Webcam medida: {:.1} FPS", rate as f64 / 10.);
+            assert!(rate > 0);
+            if camera == 3 {
+                assert!((80..=120).contains(&rate));
+            }
+        }
+        let reported = s.relay.as_ref().unwrap().links[0]
+            .as_ref()
+            .unwrap()
+            .report
+            .lock()
+            .unwrap()
+            .fps;
+        eprintln!("FPS indicados por el emisor: {reported:.1}");
+        assert!(reported > 45.);
+        assert!(fps[2] > 54. && fps[0] > 45.);
     }
     #[test]
     #[ignore = "Two local RTMP receivers with synthetic video"]

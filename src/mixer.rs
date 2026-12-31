@@ -6,6 +6,8 @@ use std::{
 };
 type Request = (Scene, Effect, u64);
 pub struct Mixer {
+    pub camera_rate: Arc<AtomicU64>,
+    pub fresh: Arc<AtomicU64>,
     worker: Option<thread::JoinHandle<()>>,
     #[cfg(test)]
     interrupt: Arc<AtomicBool>,
@@ -33,10 +35,10 @@ struct Config {
     size: usize,
 }
 struct Renderer {
+    camera: Option<capture::Capture>,
     child: Child,
     _capture: Option<capture::Capture>,
-    latest: Arc<Mutex<Option<Vec<u8>>>>,
-    spare: Arc<Mutex<Option<Vec<u8>>>>,
+    latest: Arc<Mutex<capture::Frames>>,
 }
 impl Drop for Renderer {
     fn drop(&mut self) {
@@ -66,7 +68,7 @@ impl Config {
             "2",
         ]);
         let capture = app.capture_input(&mut c)?;
-        app.video(&mut c, false, self.dual, true);
+        let camera = app.video(&mut c, false, self.dual, true)?;
         let mut child = c
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -80,28 +82,25 @@ impl Config {
         if let Some(window) = &capture {
             let _ = window.client.send(child.id());
         }
+        if let Some(cam) = &camera {
+            let _ = cam.client.send(child.id());
+        }
         let mut out = child.stdout.take().unwrap();
-        let latest = Arc::new(Mutex::new(None));
-        let spare = Arc::new(Mutex::new(None));
+        let latest = Arc::new(Mutex::new(capture::Frames::default()));
         let slot = latest.clone();
-        let pool = spare.clone();
         let size = self.size;
         thread::spawn(move || {
             let mut next = vec![0; size];
             while out.read_exact(&mut next).is_ok() {
-                next = slot
-                    .lock()
-                    .unwrap()
-                    .replace(next)
-                    .or_else(|| pool.lock().unwrap().take())
-                    .unwrap_or_else(|| vec![0; size]);
+                let reuse = slot.lock().unwrap().push(next);
+                next = reuse.unwrap_or_else(|| vec![0; size]);
             }
         });
         Ok(Renderer {
+            camera,
             child,
             _capture: capture,
             latest,
-            spare,
         })
     }
 }
@@ -227,6 +226,10 @@ impl Mixer {
         let running = active.clone();
         let state = Arc::new(AtomicU64::new(1));
         let status = state.clone();
+        let fresh = Arc::new(AtomicU64::new(0));
+        let rendered = fresh.clone();
+        let camera_rate = Arc::new(AtomicU64::new(0));
+        let measured = camera_rate.clone();
         #[cfg(test)]
         let interrupt = Arc::new(AtomicBool::new(false));
         #[cfg(test)]
@@ -320,21 +323,23 @@ impl Mixer {
                     renderer = opening.take().unwrap().join().ok().flatten();
                 }
                 if let Some(r) = &outgoing {
-                    if let Some(mut old) = r.latest.lock().unwrap().take() {
+                    let outgoing_frame = r.latest.lock().unwrap().next();
+                    if let Some(mut old) = outgoing_frame {
                         if waiting {
                             std::mem::swap(&mut current, &mut old);
                         } else if step > 0 {
                             std::mem::swap(&mut previous, &mut old);
                         }
-                        *r.spare.lock().unwrap() = Some(old);
+                        r.latest.lock().unwrap().recycle(old);
                     }
                 }
                 // Camera discovery must not mask loss of the main source.
                 let failed = (renderer.is_some() || (retry.is_none() && probe.is_none()))
                     && (opening.is_none()
-                        && renderer
-                            .as_mut()
-                            .is_none_or(|r| matches!(r.child.try_wait(), Ok(Some(_))))
+                        && renderer.as_mut().is_none_or(|r| {
+                            r.camera.as_ref().is_some_and(capture::Capture::stopped)
+                                || matches!(r.child.try_wait(), Ok(Some(_)))
+                        })
                         || (waiting && opened.elapsed() > Duration::from_secs(6))
                         || (!waiting && last_frame.elapsed() > Duration::from_secs(5)));
                 if failed {
@@ -360,8 +365,9 @@ impl Mixer {
                     waiting = false;
                     step = 0;
                 } else if let Some(r) = &renderer {
-                    let frame = r.latest.lock().unwrap().take();
+                    let frame = r.latest.lock().unwrap().next();
                     if let Some(mut next) = frame {
+                        rendered.fetch_add(1, Ordering::Relaxed);
                         last_frame = Instant::now();
                         if waiting {
                             if effect != Effect::Cut {
@@ -381,9 +387,14 @@ impl Mixer {
                             waiting = false;
                         }
                         std::mem::swap(&mut next, &mut current);
-                        *r.spare.lock().unwrap() = Some(next);
+                        r.latest.lock().unwrap().recycle(next);
                     }
                 }
+                let rate = renderer
+                    .as_ref()
+                    .and_then(|r| r.camera.as_ref())
+                    .map_or(0, |c| c.camera_rate.load(Ordering::Relaxed));
+                measured.store(rate, Ordering::Relaxed);
                 let frame = if step > 0 {
                     transition(
                         &mut blended,
@@ -415,6 +426,8 @@ impl Mixer {
             }
         });
         Ok(Self {
+            fresh,
+            camera_rate,
             worker: Some(worker),
             #[cfg(test)]
             interrupt,
